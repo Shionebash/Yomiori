@@ -16,7 +16,9 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use storage::AppStore;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use tauri_plugin_updater::UpdaterExt;
 use url::{Host, Url};
 
 const MAX_PROXY_IMAGE_BYTES: usize = 25 * 1024 * 1024;
@@ -957,12 +959,108 @@ async fn record_history(
         .await
 }
 
+#[derive(serde::Serialize)]
+struct UpdateCheckResult {
+    available: bool,
+    current_version: String,
+    version: Option<String>,
+    notes: Option<String>,
+    date: Option<String>,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct UpdateProgressEvent {
+    downloaded: u64,
+    total: Option<u64>,
+    finished: bool,
+}
+
+#[tauri::command]
+fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResult, String> {
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let updater = app
+        .updater()
+        .map_err(|e| format!("No se pudo inicializar el actualizador: {e}"))?;
+    match updater
+        .check()
+        .await
+        .map_err(|e| format!("Error buscando actualizaciones: {e}"))?
+    {
+        Some(update) => Ok(UpdateCheckResult {
+            available: true,
+            current_version,
+            version: Some(update.version.clone()),
+            notes: update.body.clone(),
+            date: update.date.map(|d| d.to_string()),
+        }),
+        None => Ok(UpdateCheckResult {
+            available: false,
+            current_version,
+            version: None,
+            notes: None,
+            date: None,
+        }),
+    }
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    let updater = app
+        .updater()
+        .map_err(|e| format!("No se pudo inicializar el actualizador: {e}"))?;
+    let Some(update) = updater
+        .check()
+        .await
+        .map_err(|e| format!("Error verificando actualización: {e}"))?
+    else {
+        return Err("No hay actualizaciones pendientes.".to_string());
+    };
+
+    let mut downloaded: u64 = 0;
+    let progress_app = app.clone();
+    let finish_app = app.clone();
+    update
+        .download_and_install(
+            move |chunk_len, content_len| {
+                downloaded += chunk_len as u64;
+                let _ = progress_app.emit(
+                    "update-progress",
+                    UpdateProgressEvent {
+                        downloaded,
+                        total: content_len,
+                        finished: false,
+                    },
+                );
+            },
+            move || {
+                let _ = finish_app.emit(
+                    "update-progress",
+                    UpdateProgressEvent {
+                        downloaded: 0,
+                        total: None,
+                        finished: true,
+                    },
+                );
+            },
+        )
+        .await
+        .map_err(|e| format!("Error descargando o instalando actualización: {e}"))?;
+
+    app.restart();
+}
+
 fn main() {
     let client = build_http_client();
     let proxy_client = client.clone();
     let store = Arc::new(AppStore::load_default());
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppCtx { client, store })
         .register_asynchronous_uri_scheme_protocol("tomo-img", move |_ctx, request, responder| {
             let client = proxy_client.clone();
@@ -1081,7 +1179,10 @@ fn main() {
             update_settings,
             toggle_library,
             record_history,
-            open_external_url
+            open_external_url,
+            get_app_version,
+            check_for_updates,
+            install_update
         ])
         .run(tauri::generate_context!())
         .expect("Error iniciando Yomiori");

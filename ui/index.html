@@ -226,6 +226,20 @@
               </label>
             </div>
           </div>
+
+          <!-- 5. Signed Auto-Updater -->
+          <div class="panel panel-wide">
+            <div class="panel-head">
+              <h2>5. Actualizaciones</h2>
+              <span id="app-version-badge" class="stat-chip">v—</span>
+            </div>
+            <div class="update-row">
+              <button id="btn-check-update" class="btn-secondary">Buscar actualizaciones</button>
+              <button id="btn-install-update" class="btn-primary" hidden>Descargar e instalar</button>
+              <span id="update-status" class="update-status">Las actualizaciones firmadas se verifican contra GitHub Releases.</span>
+            </div>
+            <div id="update-notes" class="update-notes" hidden></div>
+          </div>
         </div>
       </section>
 

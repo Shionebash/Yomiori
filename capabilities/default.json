@@ -1,12 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "identifier": "default",
-  "description": "Default capability for TomoReader main window",
+  "description": "Default capability for Yomiori main window",
   "windows": ["main"],
   "permissions": [
     "core:default",
     "core:window:allow-set-fullscreen",
     "core:window:allow-is-fullscreen",
-    "core:window:allow-set-title"
+    "core:window:allow-set-title",
+    "updater:default"
   ]
 }

@@ -49,6 +49,23 @@ cargo tauri build
 
 ---
 
+## Releases y Auto-Updater firmado
+
+Yomiori incluye `tauri-plugin-updater` configurado con firma criptográfica Ed25519 apuntando a `GitHub Releases` (`latest.json`).
+
+### Publicar una nueva versión
+
+1. Actualiza la versión en `Cargo.toml` y `tauri.conf.json` (ej. `0.2.0`).
+2. Haz commit de los cambios y crea el tag correspondiente:
+   ```bash
+   git tag v0.2.0
+   git push origin main --tags
+   ```
+3. El workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) compila los instaladores firmados (Windows, macOS y Linux), genera `latest.json` y crea un **Draft Release** en GitHub.
+4. Revisa las notas del Draft Release en GitHub y pulsa **Publish release**. A partir de ese momento, las instalaciones existentes detectarán y podrán instalar la actualización firmada desde **Ajustes → Actualizaciones**.
+
+---
+
 ## Documentación del proyecto
 
 - [Arquitectura del sistema](docs/ARCHITECTURE.md): visión general, diagrama de flujo IPC/HTTP, seguridad del proxy y ciclo de persistencia.

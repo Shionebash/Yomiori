@@ -1402,13 +1402,118 @@ function bindEvents() {
     );
     runSearch();
   });
+
+  document.getElementById("btn-check-update")?.addEventListener("click", () => {
+    checkForUpdates({ silent: false });
+  });
+
+  document.getElementById("btn-install-update")?.addEventListener("click", () => {
+    installUpdate();
+  });
+}
+
+async function loadAppVersion() {
+  const badge = document.getElementById("app-version-badge");
+  if (!badge || !invoke) return;
+  try {
+    const version = await invoke("get_app_version");
+    badge.textContent = `v${version}`;
+  } catch {
+    badge.textContent = "v—";
+  }
+}
+
+async function checkForUpdates({ silent = false } = {}) {
+  if (!invoke) return;
+  const statusEl = document.getElementById("update-status");
+  const notesEl = document.getElementById("update-notes");
+  const checkBtn = document.getElementById("btn-check-update");
+  const installBtn = document.getElementById("btn-install-update");
+
+  if (!silent && statusEl) {
+    statusEl.textContent = "Buscando actualizaciones…";
+  }
+  if (checkBtn) checkBtn.disabled = true;
+
+  try {
+    const result = await invoke("check_for_updates");
+    if (result.available) {
+      if (statusEl) {
+        statusEl.textContent = `Nueva versión disponible: v${result.version} (actual: v${result.current_version}).`;
+      }
+      if (installBtn) installBtn.hidden = false;
+      if (notesEl) {
+        if (result.notes && result.notes.trim()) {
+          notesEl.textContent = result.notes.trim();
+          notesEl.hidden = false;
+        } else {
+          notesEl.hidden = true;
+        }
+      }
+      showToast(`Actualización disponible: v${result.version} (Ajustes → Actualizaciones)`);
+    } else {
+      if (installBtn) installBtn.hidden = true;
+      if (notesEl) notesEl.hidden = true;
+      if (!silent && statusEl) {
+        statusEl.textContent = `Yomiori v${result.current_version} está actualizado.`;
+      }
+    }
+  } catch (err) {
+    if (!silent && statusEl) {
+      statusEl.textContent = `No se pudo comprobar actualizaciones: ${err}`;
+    }
+  } finally {
+    if (checkBtn) checkBtn.disabled = false;
+  }
+}
+
+async function installUpdate() {
+  if (!invoke) return;
+  const statusEl = document.getElementById("update-status");
+  const checkBtn = document.getElementById("btn-check-update");
+  const installBtn = document.getElementById("btn-install-update");
+
+  if (checkBtn) checkBtn.disabled = true;
+  if (installBtn) installBtn.disabled = true;
+  if (statusEl) statusEl.textContent = "Descargando actualización firmada…";
+
+  try {
+    await invoke("install_update");
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Error instalando actualización: ${err}`;
+    showToast("No se pudo instalar la actualización.");
+    if (checkBtn) checkBtn.disabled = false;
+    if (installBtn) installBtn.disabled = false;
+  }
+}
+
+function bindUpdateProgress() {
+  const listen = window.__TAURI__?.event?.listen;
+  if (!listen) return;
+  listen("update-progress", (event) => {
+    const statusEl = document.getElementById("update-status");
+    if (!statusEl || !event?.payload) return;
+    const { downloaded, total, finished } = event.payload;
+    if (finished) {
+      statusEl.textContent = "Instalando actualización y reiniciando…";
+    } else if (total && total > 0) {
+      const pct = Math.min(100, Math.round((downloaded / total) * 100));
+      statusEl.textContent = `Descargando actualización… ${pct}%`;
+    } else {
+      const mb = (downloaded / (1024 * 1024)).toFixed(1);
+      statusEl.textContent = `Descargando actualización… ${mb} MB`;
+    }
+  });
 }
 
 async function init() {
   document.getElementById("script-editor").value = JSON.stringify(TEMPLATE_SCRIPT, null, 2);
   bindEvents();
+  bindUpdateProgress();
+  await loadAppVersion();
   await refreshState();
   await runSearch();
+  setTimeout(() => checkForUpdates({ silent: true }), 4000);
 }
 
 window.addEventListener("DOMContentLoaded", init);
