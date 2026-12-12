@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="es" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Yomiori — Shiori Yomu</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Navigation Rail -->
+    <aside class="sidebar">
+      <button type="button" class="brand" id="btn-brand-home" title="Volver al inicio">
+        <div class="brand-mark">Y</div>
+        <div>
+          <div class="brand-name">Yomiori</div>
+          <div class="brand-sub">Shiori Yomu · Rust</div>
+        </div>
+      </button>
+
+      <nav class="nav-list" aria-label="Navegación principal">
+        <button class="nav-btn active" data-view="explore">
+          <span class="nav-ico">⌕</span>
+          <span>Explorar</span>
+        </button>
+        <button class="nav-btn" data-view="library">
+          <span class="nav-ico">◈</span>
+          <span>Biblioteca</span>
+          <span class="nav-count" id="nav-lib-count">0</span>
+        </button>
+        <button class="nav-btn" data-view="history">
+          <span class="nav-ico">◷</span>
+          <span>Historial</span>
+        </button>
+        <button class="nav-btn" data-view="settings">
+          <span class="nav-ico">⚙</span>
+          <span>Detector y Fuentes</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="shield-badge">
+          <span class="shield-dot"></span>
+          <span>Sin popups · Proxy Rust</span>
+        </div>
+        <button class="btn-ghost btn-sm" id="btn-theme-toggle" title="Cambiar tema">
+          Tema: Nocturne
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main-area">
+      <!-- EXPLORE VIEW -->
+      <section class="view active" id="view-explore">
+        <header class="topbar">
+          <div class="search-row">
+            <input
+              type="search"
+              id="search-input"
+              class="search-input"
+              placeholder="Buscar manga, manhwa o novela (ej. Solo Leveling, One Piece, Quijote)..."
+              autocomplete="off"
+            />
+            <select id="source-select" class="select-input" aria-label="Filtrar fuente">
+              <option value="all">Todas las fuentes</option>
+            </select>
+            <button id="btn-refresh-sources" class="btn-secondary" title="Actualizar fuentes y recargar catálogo">↻ Actualizar</button>
+            <button id="btn-search" class="btn-primary">Buscar</button>
+          </div>
+          <div class="filter-bar">
+            <div class="pill-group" id="kind-pills">
+              <button class="pill active" data-kind="all">Todo</button>
+              <button class="pill" data-kind="manga">Manga</button>
+              <button class="pill" data-kind="manhwa">Manhwa</button>
+              <button class="pill" data-kind="novel">Novelas</button>
+            </div>
+            <div class="pill-group hidden" id="rating-pills">
+              <button class="pill active" data-rating="all">Todos</button>
+              <button class="pill" data-rating="safe">Apto</button>
+              <button class="pill" data-rating="adult">+18</button>
+            </div>
+            <div class="pill-group" id="lang-pills">
+              <button class="pill active" data-lang="es">ES</button>
+              <button class="pill active" data-lang="en">EN</button>
+            </div>
+          </div>
+        </header>
+
+        <div class="status-line" id="explore-status">Cargando catálogo popular…</div>
+        <div class="source-warnings hidden" id="explore-warnings"></div>
+        <div class="cards-grid" id="explore-grid"></div>
+      </section>
+
+      <!-- LIBRARY VIEW -->
+      <section class="view" id="view-library">
+        <header class="section-head">
+          <div>
+            <h1>Mi Biblioteca</h1>
+            <p class="muted">Series guardadas con seguimiento local de capítulos leídos.</p>
+          </div>
+        </header>
+        <div class="cards-grid" id="library-grid"></div>
+      </section>
+
+      <!-- HISTORY VIEW -->
+      <section class="view" id="view-history">
+        <header class="section-head">
+          <div>
+            <h1>Historial de Lectura</h1>
+            <p class="muted">Retoma exactamente el último capítulo que estabas leyendo.</p>
+          </div>
+        </header>
+        <div class="history-list" id="history-list"></div>
+      </section>
+
+      <!-- SETTINGS / DETECTOR & SCRIPTS VIEW -->
+      <section class="view" id="view-settings">
+        <header class="section-head">
+          <div>
+            <h1>Detector de Páginas y Scripts de Fuentes</h1>
+            <p class="muted">Analiza cualquier URL para verificar soporte sin popups, genera su script conector y agrégalo a tu catálogo.</p>
+          </div>
+        </header>
+
+        <div class="settings-grid">
+          <!-- 1. Page Detector -->
+          <div class="panel panel-wide">
+            <div class="panel-head">
+              <h2>1. Detector de Páginas (Verificador de Soporte)</h2>
+              <span class="tag-pill">Solo lectura · Sin JS externo</span>
+            </div>
+            <div class="inline-form">
+              <input
+                type="url"
+                id="detect-url-input"
+                class="text-input"
+                placeholder="Pega la URL de una página, capítulo o feed RSS/OPDS (https://...)"
+              />
+              <button id="btn-detect" class="btn-primary">Analizar Página</button>
+            </div>
+            <div id="detect-result" class="detect-result hidden"></div>
+          </div>
+
+          <!-- 2. Script Editor & Tester -->
+          <div class="panel panel-wide">
+            <div class="panel-head">
+              <h2>2. Editor y Probador de Scripts Conectores</h2>
+              <div class="btn-row">
+                <button id="btn-new-template" class="btn-ghost btn-sm">Plantilla HTML</button>
+                <button id="btn-new-json-template" class="btn-ghost btn-sm">Plantilla JSON API</button>
+                <button id="btn-format-json" class="btn-ghost btn-sm">Formatear JSON</button>
+                <button id="btn-save-script" class="btn-primary btn-sm">Guardar Fuente</button>
+              </div>
+            </div>
+            <p class="muted small-note">
+              Cada script define selectores CSS y reglas seguras (sin ejecutar código arbitrario) para búsqueda, lista de capítulos y extracción de imágenes o texto de novela.
+            </p>
+            <textarea id="script-editor" class="code-editor" spellcheck="false"></textarea>
+
+            <div class="test-runner">
+              <select id="test-mode" class="select-input">
+                <option value="chapter">Probar Capítulo (URL)</option>
+                <option value="series">Probar Serie / Índice (URL)</option>
+                <option value="search">Probar Búsqueda (Texto)</option>
+              </select>
+              <input
+                type="text"
+                id="test-input"
+                class="text-input"
+                placeholder="URL del capítulo/serie o término de búsqueda para probar el script..."
+              />
+              <button id="btn-test-script" class="btn-secondary">Probar Script</button>
+            </div>
+            <div id="script-test-output" class="test-output hidden"></div>
+          </div>
+
+          <!-- 3. Installed Sources List -->
+          <div class="panel">
+            <div class="panel-head">
+              <h2>3. Fuentes Configuradas</h2>
+              <button id="btn-refresh-all-sources" class="btn-ghost btn-sm">↻ Actualizar fuentes</button>
+            </div>
+            <div id="sources-list" class="sources-list"></div>
+          </div>
+
+          <!-- 4. Local Library & Preferences -->
+          <div class="panel">
+            <div class="panel-head">
+              <h2>4. Carpetas Locales y Preferencias</h2>
+            </div>
+            <div class="inline-form">
+              <input
+                type="text"
+                id="local-folder-input"
+                class="text-input"
+                placeholder="Ej. C:\Users\TuUsuario\Mangas"
+              />
+              <button id="btn-add-folder" class="btn-secondary">Añadir</button>
+            </div>
+            <div id="local-folders-list" class="folder-list"></div>
+
+            <div class="pref-group">
+              <label class="pref-label" for="pref-manga-mode">Modo por defecto (Manga/Manhwa)</label>
+              <select id="pref-manga-mode" class="select-input">
+                <option value="webtoon">Webtoon / Manhwa (Scroll continuo)</option>
+                <option value="paged">Manga (Página a página)</option>
+              </select>
+            </div>
+
+            <div class="pref-group">
+              <label class="pref-toggle-row">
+                <input type="checkbox" id="pref-show-nsfw" />
+                <span>Mostrar contenido +18 (NSFW)</span>
+              </label>
+              <label class="pref-toggle-row">
+                <input type="checkbox" id="pref-blur-nsfw" checked />
+                <span>Difuminar portadas +18 en el catálogo</span>
+              </label>
+              <label class="pref-toggle-row">
+                <input type="checkbox" id="pref-show-external" />
+                <span>Mostrar capítulos externos de MangaDex (etiqueta Externo ↗)</span>
+              </label>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SERIES DETAIL VIEW -->
+      <section class="view" id="view-detail">
+        <div class="detail-topbar">
+          <button id="btn-detail-back" class="btn-ghost">← Volver</button>
+          <div class="btn-row">
+            <button id="btn-search-other-sources" class="btn-secondary">Sincronizar otras fuentes</button>
+            <button id="btn-toggle-bookmark" class="btn-primary">Guardar en Biblioteca</button>
+          </div>
+        </div>
+        <div id="detail-content"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- DISTRACTION-FREE READER OVERLAY -->
+  <div class="reader-overlay hidden" id="reader-overlay">
+    <header class="reader-bar">
+      <div class="reader-bar-left">
+        <button id="btn-reader-close" class="btn-ghost btn-sm">✕ Salir</button>
+        <div class="reader-title-wrap">
+          <div class="reader-series" id="reader-series-title"></div>
+          <div class="reader-chapter" id="reader-chapter-title"></div>
+        </div>
+      </div>
+
+      <div class="reader-controls" id="reader-manga-controls">
+        <button id="btn-mode-webtoon" class="pill active">Webtoon</button>
+        <button id="btn-mode-paged" class="pill">Paginado</button>
+        <label class="zoom-wrap">
+          <span>Ancho</span>
+          <input type="range" id="reader-width-range" min="45" max="100" value="78" />
+        </label>
+        <span class="page-counter" id="reader-page-counter">0 / 0</span>
+      </div>
+
+      <div class="reader-controls hidden" id="reader-novel-controls">
+        <button id="btn-font-dec" class="btn-ghost btn-sm">A-</button>
+        <span class="page-counter" id="novel-font-label">19px</span>
+        <button id="btn-font-inc" class="btn-ghost btn-sm">A+</button>
+        <select id="novel-theme-select" class="select-input select-sm">
+          <option value="dark">Tinta Oscura</option>
+          <option value="sepia">Sepia</option>
+          <option value="paper">Papel Claro</option>
+        </select>
+      </div>
+
+      <div class="reader-bar-right">
+        <button id="btn-prev-chapter" class="btn-ghost btn-sm">← Anterior</button>
+        <button id="btn-next-chapter" class="btn-primary btn-sm">Siguiente →</button>
+      </div>
+    </header>
+
+    <div class="reader-stage" id="reader-stage"></div>
+  </div>
+
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

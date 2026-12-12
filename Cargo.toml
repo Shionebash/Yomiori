@@ -1,0 +1,24 @@
+[package]
+name = "yomiori"
+version = "0.1.0"
+description = "Yomiori (Shiori Yomu) — Personal ad-free desktop reader for manga, manhwa, and novels with page detector and custom connector scripts."
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "brotli"] }
+scraper = "0.22"
+url = "2"
+regex = "1"
+dirs = "5"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+chrono = { version = "0.4", features = ["serde"] }
+percent-encoding = "2"
+roxmltree = "0.20"
+base64 = "0.22"

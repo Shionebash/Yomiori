@@ -1,0 +1,41 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Tauri generated artifacts & signing secrets (NEVER commit private keys)
+gen/schemas/
+*.key
+*.key.pub
+*.pem
+*.p12
+*.pfx
+*.sig
+tauri.signing.*
+.env
+.env.*
+
+# Local application runtime state, backups & user libraries
+yomiori_state.json
+tomo_state.json
+state.json
+*.bak
+*.tmp
+*.log
+local-library/
+
+# Node / frontend tooling (if added later)
+node_modules/
+dist/
+
+# IDEs & editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Operating System junk
+.DS_Store
+Thumbs.db
+desktop.ini
