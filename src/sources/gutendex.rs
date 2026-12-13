@@ -8,10 +8,12 @@ use std::error::Error as _;
 use std::time::Duration;
 
 const GUTENDEX_API: &str = "https://gutendex.com/books/";
+const GUTENBERG_OPDS_SEARCH: &str = "https://www.gutenberg.org/ebooks/search.opds/";
+const GUTENBERG_BASE: &str = "https://www.gutenberg.org";
 
 fn format_reqwest_error(context: &str, err: &reqwest::Error) -> String {
     if err.is_timeout() {
-        return format!("{context}: tiempo de espera agotado (Gutendex no respondió a tiempo)");
+        return format!("{context}: tiempo de espera agotado (el servidor no respondió a tiempo)");
     }
     if let Some(src) = err.source() {
         return format!("{context}: {src}");
@@ -178,6 +180,302 @@ fn interleave_unique(a: Vec<SeriesSummary>, b: Vec<SeriesSummary>) -> Vec<Series
     combined
 }
 
+fn extract_gutenberg_book_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let after = trimmed.rsplit("/ebooks/").next()?;
+    let id = after.strip_suffix(".opds").unwrap_or(after);
+    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+fn language_name_to_code(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "spanish" | "español" | "es" => Some("es"),
+        "english" | "inglés" | "en" => Some("en"),
+        "french" | "français" | "fr" => Some("fr"),
+        "german" | "deutsch" | "de" => Some("de"),
+        "italian" | "italiano" | "it" => Some("it"),
+        "portuguese" | "português" | "pt" => Some("pt"),
+        "catalan" | "català" | "ca" => Some("ca"),
+        "japanese" | "ja" => Some("ja"),
+        "chinese" | "zh" => Some("zh"),
+        "latin" | "la" => Some("la"),
+        "dutch" | "nl" => Some("nl"),
+        "russian" | "ru" => Some("ru"),
+        "hungarian" | "hu" => Some("hu"),
+        "finnish" | "fi" => Some("fi"),
+        "swedish" | "sv" => Some("sv"),
+        "polish" | "pl" => Some("pl"),
+        "greek" | "el" => Some("el"),
+        "esperanto" | "eo" => Some("eo"),
+        _ => None,
+    }
+}
+
+fn infer_language_from_title(raw_title: &str) -> (String, String) {
+    let trimmed = raw_title.trim();
+    if let Some(open_idx) = trimmed.rfind(" (") {
+        if let Some(lang_part) = trimmed[open_idx + 2..].strip_suffix(')') {
+            if let Some(code) = language_name_to_code(lang_part) {
+                let clean = trimmed[..open_idx].trim().to_string();
+                if !clean.is_empty() {
+                    return (clean, code.to_string());
+                }
+            }
+        }
+    }
+    (trimmed.to_string(), "en".to_string())
+}
+
+fn gutenberg_cover_url(book_id: &str) -> String {
+    format!("{GUTENBERG_BASE}/cache/epub/{book_id}/pg{book_id}.cover.medium.jpg")
+}
+
+fn gutenberg_text_url(book_id: &str) -> String {
+    format!("{GUTENBERG_BASE}/ebooks/{book_id}.txt.utf-8")
+}
+
+fn parse_opds_search_feed(xml: &str) -> Result<Vec<SeriesSummary>, String> {
+    let doc = roxmltree::Document::parse(xml)
+        .map_err(|e| format!("Error leyendo catálogo OPDS de Project Gutenberg: {e}"))?;
+
+    let mut books = Vec::new();
+    for entry in doc.descendants().filter(|n| n.has_tag_name("entry")) {
+        let book_id = entry
+            .children()
+            .find(|n| n.has_tag_name("id"))
+            .and_then(|n| n.text())
+            .and_then(extract_gutenberg_book_id)
+            .or_else(|| {
+                entry
+                    .children()
+                    .filter(|n| n.has_tag_name("link"))
+                    .find(|n| n.attribute("rel") == Some("subsection"))
+                    .and_then(|n| n.attribute("href"))
+                    .and_then(extract_gutenberg_book_id)
+            });
+
+        let Some(id) = book_id else {
+            continue;
+        };
+
+        let Some(raw_title) = entry
+            .children()
+            .find(|n| n.has_tag_name("title"))
+            .and_then(|n| n.text())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+
+        let (title, lang) = infer_language_from_title(raw_title);
+        let author = entry
+            .children()
+            .find(|n| n.has_tag_name("content"))
+            .and_then(|n| n.text())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        books.push(SeriesSummary {
+            id: id.clone(),
+            source_id: "gutendex".into(),
+            source_name: "Project Gutenberg".into(),
+            title,
+            alt_title: None,
+            cover_url: Some(gutenberg_cover_url(&id)),
+            description: "Novela de dominio público gratuita (Project Gutenberg).".into(),
+            kind: ContentKind::Novel,
+            languages: vec![lang],
+            status: Some("Completa".into()),
+            author,
+            tags: Vec::new(),
+            url: gutenberg_text_url(&id),
+            content_rating: ContentRating::Safe,
+            is_adult: false,
+            sources: Vec::new(),
+        });
+    }
+
+    Ok(books)
+}
+
+fn parse_opds_book_feed(xml: &str, book_id: &str) -> Result<Option<SeriesSummary>, String> {
+    let doc = roxmltree::Document::parse(xml)
+        .map_err(|e| format!("Error leyendo ficha OPDS de Project Gutenberg: {e}"))?;
+
+    let Some(entry) = doc.descendants().find(|n| n.has_tag_name("entry")) else {
+        return Ok(None);
+    };
+
+    let Some(raw_title) = entry
+        .children()
+        .find(|n| n.has_tag_name("title"))
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+
+    let (title, mut lang) = infer_language_from_title(raw_title);
+
+    let author = entry
+        .children()
+        .find(|n| n.has_tag_name("author"))
+        .and_then(|a| a.children().find(|n| n.has_tag_name("name")))
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let tags: Vec<String> = entry
+        .children()
+        .filter(|n| {
+            n.has_tag_name("category")
+                && n.attribute("scheme")
+                    .map(|s| s.ends_with("/LCSH"))
+                    .unwrap_or(false)
+        })
+        .filter_map(|n| n.attribute("term").map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .take(4)
+        .collect();
+
+    let cover_url = entry
+        .children()
+        .filter(|n| n.has_tag_name("link"))
+        .find(|n| n.attribute("rel") == Some("http://opds-spec.org/image"))
+        .and_then(|n| n.attribute("href"))
+        .map(ToString::to_string)
+        .or_else(|| Some(gutenberg_cover_url(book_id)));
+
+    let mut summary_text: Option<String> = None;
+    let mut downloads: Option<String> = None;
+    if let Some(content) = entry.children().find(|n| n.has_tag_name("content")) {
+        for p in content.descendants().filter(|n| n.has_tag_name("p")) {
+            let text: String = p
+                .descendants()
+                .filter(|n| n.is_text())
+                .filter_map(|n| n.text())
+                .collect::<Vec<_>>()
+                .join("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if let Some(rest) = text.strip_prefix("Language:") {
+                if let Some(code) = language_name_to_code(rest) {
+                    lang = code.to_string();
+                }
+            } else if let Some(rest) = text.strip_prefix("Downloads:") {
+                let d = rest.trim();
+                if !d.is_empty() {
+                    downloads = Some(d.to_string());
+                }
+            } else if let Some(rest) = text.strip_prefix("Summary:") {
+                let s = rest.trim();
+                if !s.is_empty() {
+                    summary_text = Some(s.to_string());
+                }
+            }
+        }
+    }
+
+    let description = match (summary_text, downloads) {
+        (Some(s), _) => s,
+        (None, Some(d)) => format!(
+            "Novela de dominio público gratuita ({d} descargas). {}",
+            tags.join(" · ")
+        )
+        .trim()
+        .to_string(),
+        (None, None) => {
+            if tags.is_empty() {
+                "Novela de dominio público gratuita (Project Gutenberg).".into()
+            } else {
+                format!("Novela de dominio público gratuita. {}", tags.join(" · "))
+            }
+        }
+    };
+
+    Ok(Some(SeriesSummary {
+        id: book_id.to_string(),
+        source_id: "gutendex".into(),
+        source_name: "Project Gutenberg".into(),
+        title,
+        alt_title: None,
+        cover_url,
+        description,
+        kind: ContentKind::Novel,
+        languages: vec![lang],
+        status: Some("Completa".into()),
+        author,
+        tags,
+        url: gutenberg_text_url(book_id),
+        content_rating: ContentRating::Safe,
+        is_adult: false,
+        sources: Vec::new(),
+    }))
+}
+
+async fn fetch_opds_search(
+    client: &Client,
+    params: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<Vec<SeriesSummary>, String> {
+    let mut req = client.get(GUTENBERG_OPDS_SEARCH).timeout(timeout);
+    if !params.is_empty() {
+        req = req.query(params);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format_reqwest_error("Error conectando con Project Gutenberg", &e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Project Gutenberg respondió HTTP {}", resp.status()));
+    }
+
+    let xml = resp
+        .text()
+        .await
+        .map_err(|e| format!("Error leyendo respuesta de Project Gutenberg: {e}"))?;
+
+    parse_opds_search_feed(&xml)
+}
+
+async fn fetch_opds_book_detail(
+    client: &Client,
+    book_id: &str,
+    timeout: Duration,
+) -> Result<Option<SeriesSummary>, String> {
+    if book_id.is_empty() || !book_id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("ID de libro inválido para Project Gutenberg".into());
+    }
+    let url = format!("{GUTENBERG_BASE}/ebooks/{book_id}.opds");
+    let resp = client
+        .get(url)
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|e| format_reqwest_error("Error cargando novela de Project Gutenberg", &e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Project Gutenberg respondió HTTP {}", resp.status()));
+    }
+
+    let xml = resp
+        .text()
+        .await
+        .map_err(|e| format!("Error leyendo ficha de Project Gutenberg: {e}"))?;
+
+    parse_opds_book_feed(&xml, book_id)
+}
+
 pub async fn search(
     client: &Client,
     query: &str,
@@ -206,8 +504,8 @@ pub async fn search(
             let params_a = [("languages", lang_codes[0])];
             let params_b = [("languages", lang_codes[1])];
             let (res_a, res_b) = tokio::join!(
-                fetch_books_page(client, &params_a, Duration::from_secs(10)),
-                fetch_books_page(client, &params_b, Duration::from_secs(10)),
+                fetch_books_page(client, &params_a, Duration::from_secs(8)),
+                fetch_books_page(client, &params_b, Duration::from_secs(8)),
             );
             let items_a = match res_a {
                 Ok(items) => items,
@@ -225,7 +523,9 @@ pub async fn search(
             };
             interleave_unique(items_a, items_b)
         } else {
-            match fetch_books_page(client, &[("languages", lang_codes[0])], Duration::from_secs(10)).await {
+            match fetch_books_page(client, &[("languages", lang_codes[0])], Duration::from_secs(8))
+                .await
+            {
                 Ok(items) => items,
                 Err(e) => {
                     last_err = Some(e);
@@ -235,20 +535,42 @@ pub async fn search(
         };
 
         if combined.is_empty() {
-            // Fallback to the unfiltered `/books/` endpoint (also edge-cached).
-            match fetch_books_page(client, &[], Duration::from_secs(10)).await {
-                Ok(items) => items,
-                Err(fallback_err) => {
-                    return Err(last_err.unwrap_or(fallback_err));
-                }
+            // Fallback to Project Gutenberg's official OPDS catalog (popular downloads).
+            match fetch_opds_search(
+                client,
+                &[("sort_order", "downloads")],
+                Duration::from_secs(12),
+            )
+            .await
+            {
+                Ok(items) if !items.is_empty() => items,
+                Ok(_) => match fetch_books_page(client, &[], Duration::from_secs(8)).await {
+                    Ok(items) => items,
+                    Err(fallback_err) => return Err(last_err.unwrap_or(fallback_err)),
+                },
+                Err(opds_err) => match fetch_books_page(client, &[], Duration::from_secs(8)).await {
+                    Ok(items) => items,
+                    Err(_) => return Err(last_err.unwrap_or(opds_err)),
+                },
             }
         } else {
             combined
         }
     } else {
-        // Combining `languages` + `search` bypasses cache and often hangs on Gutendex;
-        // query `?search=` directly and filter by language locally below.
-        fetch_books_page(client, &[("search", trimmed_q)], Duration::from_secs(15)).await?
+        // Gutendex `?search=` bypasses Cloudflare cache and frequently hangs or returns 503.
+        // Use Project Gutenberg's official OPDS search directly (~0.5–1.2s), falling back to
+        // Gutendex only if OPDS fails.
+        match fetch_opds_search(client, &[("query", trimmed_q)], Duration::from_secs(12)).await {
+            Ok(items) => items,
+            Err(opds_err) => {
+                match fetch_books_page(client, &[("search", trimmed_q)], Duration::from_secs(10))
+                    .await
+                {
+                    Ok(items) => items,
+                    Err(_) => return Err(opds_err),
+                }
+            }
+        }
     };
 
     let filtered: Vec<SeriesSummary> = all_books
@@ -272,22 +594,30 @@ pub async fn search(
 }
 
 pub async fn get_series_detail(client: &Client, book_id: &str) -> Result<SeriesDetail, String> {
-    // Prefer `/books/?ids={id}` which is much more reliable than `/books/{id}/` under load.
-    let mut summary = match fetch_books_page(client, &[("ids", book_id)], Duration::from_secs(10)).await {
-        Ok(mut items) if !items.is_empty() => Some(items.remove(0)),
+    // Prefer Project Gutenberg's official OPDS endpoint (~0.5–1s) over Gutendex which often
+    // times out or returns 503 on uncached book lookups.
+    let mut summary = match fetch_opds_book_detail(client, book_id, Duration::from_secs(10)).await {
+        Ok(Some(item)) => Some(item),
         _ => None,
     };
 
     if summary.is_none() {
+        summary = match fetch_books_page(client, &[("ids", book_id)], Duration::from_secs(8)).await {
+            Ok(mut items) if !items.is_empty() => Some(items.remove(0)),
+            _ => None,
+        };
+    }
+
+    if summary.is_none() {
         let resp = client
             .get(format!("{GUTENDEX_API}{book_id}/"))
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(10))
             .send()
             .await
-            .map_err(|e| format_reqwest_error("Error cargando novela de Gutendex", &e))?;
+            .map_err(|e| format_reqwest_error("Error cargando novela de Project Gutenberg", &e))?;
 
         if !resp.status().is_success() {
-            return Err(format!("Gutendex respondió HTTP {}", resp.status()));
+            return Err(format!("Project Gutenberg respondió HTTP {}", resp.status()));
         }
 
         let json: Value = resp
@@ -447,5 +777,68 @@ mod tests {
         let merged = interleave_unique(es, en);
         let ids: Vec<&str> = merged.iter().map(|b| b.id.as_str()).collect();
         assert_eq!(ids, vec!["2000", "1342", "99"]);
+    }
+
+    #[test]
+    fn parses_opds_search_feed_and_skips_non_book_entries() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>https://www.gutenberg.org/ebooks/2000.opds</id>
+    <title>Don Quijote (Spanish)</title>
+    <content type="text">Miguel de Cervantes Saavedra</content>
+    <link rel="subsection" href="/ebooks/2000.opds"/>
+  </entry>
+  <entry>
+    <id>https://www.gutenberg.org/ebooks/84.opds</id>
+    <title>Frankenstein; Or, The Modern Prometheus</title>
+    <content type="text">Mary Wollstonecraft Shelley</content>
+  </entry>
+  <entry>
+    <id>https://www.gutenberg.org/ebooks/author/505.opds</id>
+    <title>More by Author</title>
+  </entry>
+</feed>"#;
+
+        let books = parse_opds_search_feed(xml).expect("valid OPDS XML");
+        assert_eq!(books.len(), 2);
+        assert_eq!(books[0].id, "2000");
+        assert_eq!(books[0].title, "Don Quijote");
+        assert_eq!(books[0].languages, vec!["es"]);
+        assert_eq!(books[0].author.as_deref(), Some("Miguel de Cervantes Saavedra"));
+        assert_eq!(books[0].url, "https://www.gutenberg.org/ebooks/2000.txt.utf-8");
+        assert_eq!(books[1].id, "84");
+        assert_eq!(books[1].languages, vec!["en"]);
+    }
+
+    #[test]
+    fn parses_opds_book_detail_feed() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>Don Quijote</title>
+    <author><name>Cervantes Saavedra, Miguel de</name></author>
+    <category scheme="http://purl.org/dc/terms/LCSH" term="Picaresque literature"/>
+    <category scheme="http://purl.org/dc/terms/LCSH" term="Romances"/>
+    <link rel="http://opds-spec.org/image" href="https://www.gutenberg.org/cache/epub/2000/pg2000.cover.medium.jpg"/>
+    <content type="xhtml">
+      <div xmlns="http://www.w3.org/1999/xhtml">
+        <p>Summary: A classic Spanish novel.</p>
+        <p>Downloads: 4894</p>
+        <p>Language: Spanish</p>
+      </div>
+    </content>
+  </entry>
+</feed>"#;
+
+        let book = parse_opds_book_feed(xml, "2000")
+            .expect("valid detail XML")
+            .expect("entry present");
+        assert_eq!(book.id, "2000");
+        assert_eq!(book.title, "Don Quijote");
+        assert_eq!(book.languages, vec!["es"]);
+        assert_eq!(book.author.as_deref(), Some("Cervantes Saavedra, Miguel de"));
+        assert_eq!(book.tags, vec!["Picaresque literature", "Romances"]);
+        assert_eq!(book.description, "A classic Spanish novel.");
     }
 }
