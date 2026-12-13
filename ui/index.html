@@ -119,6 +119,13 @@
           </div>
         </header>
         <div class="cards-grid" id="library-grid"></div>
+        <div class="section-mascot-footer hidden" id="library-info-footer">
+          <img class="section-mascot-icon" src="assets/chibi-empty-library.png" alt="Shiori Biblioteca" />
+          <div class="section-mascot-copy">
+            <strong>Tu Biblioteca</strong>
+            <span>Aquí encontrarás todas las series que guardes como favoritas, con seguimiento automático de capítulos leídos y acceso rápido a tus fuentes.</span>
+          </div>
+        </div>
       </section>
 
       <!-- DOWNLOADS (OFFLINE) VIEW -->
@@ -142,6 +149,13 @@
           </div>
         </header>
         <div class="history-list" id="history-list"></div>
+        <div class="section-mascot-footer hidden" id="history-info-footer">
+          <img class="section-mascot-icon" src="assets/chibi-empty-history.png" alt="Shiori Historial" />
+          <div class="section-mascot-copy">
+            <strong>Tu Historial de Lectura</strong>
+            <span>Aquí aparecerán los últimos capítulos que has leído para retomar tu lectura justo donde la dejaste.</span>
+          </div>
+        </div>
       </section>
 
       <!-- SETTINGS / SOURCES & APPEARANCE VIEW -->
@@ -410,7 +424,8 @@
       <div class="reader-controls" id="reader-manga-controls">
         <button id="btn-mode-webtoon" class="pill active">Webtoon</button>
         <button id="btn-mode-paged" class="pill">Paginado</button>
-        <label class="zoom-wrap">
+        <button id="btn-mode-motion" class="pill">Cine</button>
+        <label class="zoom-wrap" id="reader-width-wrap">
           <span>Ancho</span>
           <input type="range" id="reader-width-range" min="45" max="100" value="78" />
         </label>
@@ -446,6 +461,7 @@
 
   <div class="toast hidden" id="toast"></div>
 
+  <script src="motion-player.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

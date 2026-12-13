@@ -14,20 +14,23 @@ use models::{
     SeriesSourceRef, SeriesSummary, SourceInfo,
 };
 use reqwest::Client;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use storage::AppStore;
 use tauri::{AppHandle, Emitter, State};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri_plugin_updater::UpdaterExt;
+use tokio::sync::Mutex;
 use url::{Host, Url};
 
 pub(crate) const MAX_PROXY_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+const MOTION_ANALYZER_TIMEOUT_SECS: u64 = 600;
 
 struct AppCtx {
     client: Client,
     store: Arc<AppStore>,
+    motion_jobs: Arc<Mutex<HashSet<String>>>,
 }
 
 fn build_http_client() -> Client {
@@ -867,6 +870,273 @@ async fn fetch_chapter_content_online(
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+struct MotionProgressEvent {
+    key: String,
+    source_id: String,
+    chapter_id: String,
+    percent: u8,
+    message: String,
+    done: bool,
+    error: Option<String>,
+}
+
+#[tauri::command]
+async fn list_motion_ready_chapters(ctx: State<'_, AppCtx>) -> Result<Vec<String>, String> {
+    let data = ctx.store.get_state().await;
+    let dl_root = ctx.store.downloads_root();
+    let ready = data
+        .downloads
+        .iter()
+        .filter(|d| offline::has_motion_timeline(&dl_root, d))
+        .map(|d| format!("{}::{}", d.source_id, d.chapter_id))
+        .collect();
+    Ok(ready)
+}
+
+#[tauri::command]
+async fn analyze_chapter_motion(
+    app: tauri::AppHandle,
+    ctx: State<'_, AppCtx>,
+    source_id: String,
+    chapter_id: String,
+) -> Result<serde_json::Value, String> {
+    let key = format!("{source_id}::{chapter_id}");
+    {
+        let mut jobs = ctx.motion_jobs.lock().await;
+        if !jobs.insert(key.clone()) {
+            return Err("Este capítulo ya se está analizando.".to_string());
+        }
+    }
+
+    let result = run_motion_analysis(&app, &ctx, &key, &source_id, &chapter_id).await;
+
+    {
+        let mut jobs = ctx.motion_jobs.lock().await;
+        jobs.remove(&key);
+    }
+
+    result
+}
+
+async fn run_motion_analysis(
+    app: &tauri::AppHandle,
+    ctx: &State<'_, AppCtx>,
+    key: &str,
+    source_id: &str,
+    chapter_id: &str,
+) -> Result<serde_json::Value, String> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::process::Command;
+
+    let entry = ctx
+        .store
+        .find_download(source_id, chapter_id)
+        .await
+        .ok_or_else(|| "El capítulo debe estar descargado offline primero.".to_string())?;
+
+    let dl_root = ctx.store.downloads_root();
+    let chapter_dir = offline::resolve_chapter_dir(&dl_root, &entry)
+        .ok_or_else(|| "Ruta de capítulo offline inválida.".to_string())?;
+
+    let mode = offline::select_analyzer_mode(&dl_root, &entry)?;
+    let (exe_path, base_args) = offline::resolve_analyzer_command(mode).ok_or_else(|| {
+        "No se encontró el analizador de Modo Cine empaquetado ni scripts/motion_analyzer."
+            .to_string()
+    })?;
+
+    let start_msg = if mode == "manga" {
+        "Iniciando analizador de manga (viñetas por página)…".to_string()
+    } else {
+        "Iniciando analizador de paneles…".to_string()
+    };
+
+    let _ = app.emit(
+        "motion-progress",
+        MotionProgressEvent {
+            key: key.to_string(),
+            source_id: source_id.to_string(),
+            chapter_id: chapter_id.to_string(),
+            percent: 2,
+            message: start_msg,
+            done: false,
+            error: None,
+        },
+    );
+
+    let mut cmd = Command::new(&exe_path);
+    for arg in &base_args {
+        cmd.arg(arg);
+    }
+    cmd.arg(&chapter_dir)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    {
+        // CREATE_NO_WINDOW prevents a console window flash on Windows
+        cmd.creation_flags(0x08000000);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("No se pudo ejecutar el analizador ({}): {e}", exe_path.display()))?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let app_clone = app.clone();
+    let key_clone = key.to_string();
+    let sid_clone = source_id.to_string();
+    let cid_clone = chapter_id.to_string();
+
+    let stdout_task = tokio::spawn(async move {
+        if let Some(out) = stdout {
+            let mut reader = BufReader::new(out);
+            let mut buf = Vec::new();
+            while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&buf);
+                if let Some(rest) = line.trim().strip_prefix("PROGRESS:") {
+                    if let Some((pct_str, msg)) = rest.split_once(':') {
+                        if let Ok(pct) = pct_str.trim().parse::<u8>() {
+                            let _ = app_clone.emit(
+                                "motion-progress",
+                                MotionProgressEvent {
+                                    key: key_clone.clone(),
+                                    source_id: sid_clone.clone(),
+                                    chapter_id: cid_clone.clone(),
+                                    percent: pct.min(99),
+                                    message: msg.trim().to_string(),
+                                    done: false,
+                                    error: None,
+                                },
+                            );
+                        }
+                    }
+                }
+                buf.clear();
+            }
+        }
+    });
+
+    let stderr_task = tokio::spawn(async move {
+        let mut errs = Vec::new();
+        if let Some(err_stream) = stderr {
+            let mut reader = BufReader::new(err_stream);
+            let mut buf = Vec::new();
+            while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if errs.len() < 40 {
+                    errs.push(String::from_utf8_lossy(&buf).trim_end().to_string());
+                }
+                buf.clear();
+            }
+        }
+        errs.join("\n")
+    });
+
+    let wait_res = tokio::time::timeout(
+        std::time::Duration::from_secs(MOTION_ANALYZER_TIMEOUT_SECS),
+        child.wait(),
+    )
+    .await;
+
+    let status = match wait_res {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Err(format!("Error esperando al analizador: {e}")),
+        Err(_) => {
+            let _ = child.kill().await;
+            let msg = "El analizador superó el tiempo máximo de espera (10 min).".to_string();
+            let _ = app.emit(
+                "motion-progress",
+                MotionProgressEvent {
+                    key: key.to_string(),
+                    source_id: source_id.to_string(),
+                    chapter_id: chapter_id.to_string(),
+                    percent: 0,
+                    message: "Tiempo de espera agotado".to_string(),
+                    done: true,
+                    error: Some(msg.clone()),
+                },
+            );
+            return Err(msg);
+        }
+    };
+
+    let _ = stdout_task.await;
+    let stderr_text = stderr_task.await.unwrap_or_default();
+
+    if !status.success() {
+        let msg = if stderr_text.trim().is_empty() {
+            format!("El analizador terminó con código {:?}", status.code())
+        } else {
+            stderr_text.trim().to_string()
+        };
+        let _ = app.emit(
+            "motion-progress",
+            MotionProgressEvent {
+                key: key.to_string(),
+                source_id: source_id.to_string(),
+                chapter_id: chapter_id.to_string(),
+                percent: 0,
+                message: "Error durante el análisis".to_string(),
+                done: true,
+                error: Some(msg.clone()),
+            },
+        );
+        return Err(msg);
+    }
+
+    let timeline = offline::load_motion_timeline(&dl_root, &entry)
+        .ok_or_else(|| "El analizador terminó pero no se encontró motion/timeline.json.".to_string())?;
+
+    let panel_count = timeline
+        .get("panelCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let bubble_count = timeline
+        .get("bubbleCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    let _ = app.emit(
+        "motion-progress",
+        MotionProgressEvent {
+            key: key.to_string(),
+            source_id: source_id.to_string(),
+            chapter_id: chapter_id.to_string(),
+            percent: 100,
+            message: format!("Modo Cine listo ({panel_count} paneles, {bubble_count} globos)"),
+            done: true,
+            error: None,
+        },
+    );
+
+    Ok(timeline)
+}
+
+#[tauri::command]
+async fn get_motion_timeline(
+    ctx: State<'_, AppCtx>,
+    source_id: String,
+    chapter_id: String,
+) -> Result<Option<serde_json::Value>, String> {
+    if let Some(entry) = ctx.store.find_download(&source_id, &chapter_id).await {
+        return Ok(offline::load_motion_timeline(
+            &ctx.store.downloads_root(),
+            &entry,
+        ));
+    }
+    Ok(None)
+}
+
 #[tauri::command]
 async fn get_chapter_content(
     ctx: State<'_, AppCtx>,
@@ -1135,7 +1405,11 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(AppCtx { client, store })
+        .manage(AppCtx {
+            client,
+            store,
+            motion_jobs: Arc::new(Mutex::new(HashSet::new())),
+        })
         .register_asynchronous_uri_scheme_protocol("tomo-img", move |_ctx, request, responder| {
             let client = proxy_client.clone();
             let dl_root = downloads_root.clone();
@@ -1270,6 +1544,9 @@ fn main() {
             get_series_detail,
             find_matching_sources,
             get_chapter_content,
+            get_motion_timeline,
+            list_motion_ready_chapters,
+            analyze_chapter_motion,
             download_chapter,
             delete_downloaded_chapter,
             delete_downloaded_series,

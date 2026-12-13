@@ -14,7 +14,7 @@ fn extract_slug(raw: &str) -> Option<String> {
     if let Ok(u) = Url::parse(trimmed) {
         return u
             .path_segments()
-            .and_then(|segs| segs.filter(|s| !s.is_empty()).last())
+            .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
             .map(|s| s.to_string());
     }
     trimmed
@@ -354,6 +354,13 @@ fn parse_search_json(val: &Value, api: &JsonApiConfig, script: &CustomSourceScri
     out
 }
 
+fn extract_chapter_version_link(ch: &Value) -> Option<String> {
+    ch.get("versions")?
+        .as_array()?
+        .iter()
+        .find_map(|v| json_str(v, Some("link")))
+}
+
 fn parse_series_json(
     val: &Value,
     series_id: &str,
@@ -382,7 +389,14 @@ fn parse_series_json(
     let ch_path = api.chapters_path.as_deref().unwrap_or("chapters");
     if let Some(arr) = json_at_path(val, ch_path).and_then(|v| v.as_array()) {
         for ch in arr {
-            let Some(raw_cid) = json_str(ch, api.chapter_id_path.as_deref().or(Some("id"))) else {
+            let id_path = api.chapter_id_path.as_deref().or(Some("id"));
+            let Some(raw_cid) = (match id_path {
+                Some("link") => extract_chapter_version_link(ch).or_else(|| json_str(ch, id_path)),
+                Some("versions.0.link") => json_str(ch, id_path)
+                    .or_else(|| extract_chapter_version_link(ch))
+                    .or_else(|| json_str(ch, Some("link"))),
+                _ => json_str(ch, id_path).or_else(|| extract_chapter_version_link(ch)),
+            }) else {
                 continue;
             };
             let mut cid = if api
@@ -1501,6 +1515,86 @@ mod tests {
         assert_eq!(
             detail.chapters[0].url,
             "https://api.manhwaweb.com/chapters/see_new/la_magiadeunretornadodebeserespecial_1720361311845-269_01"
+        );
+    }
+
+    #[test]
+    fn test_prefers_chapter_versions_link_for_manhwaweb_see_new() {
+        let api = JsonApiConfig {
+            series_title_path: Some("name_esp".into()),
+            chapters_path: Some("chapters".into()),
+            chapter_id_path: Some("link".into()),
+            chapter_number_path: Some("chapter".into()),
+            chapter_url_template: Some("https://api.manhwaweb.com/chapters/see_new/{id}".into()),
+            ..Default::default()
+        };
+        let script = CustomSourceScript {
+            id: "manhwaweb-com".into(),
+            name: "manhwaweb.com".into(),
+            enabled: true,
+            base_url: "https://manhwaweb.com".into(),
+            content_kind: ContentKind::Manhwa,
+            default_adult: false,
+            languages: vec!["es".into()],
+            headers: HashMap::new(),
+            feed_url: None,
+            json_api: Some(api.clone()),
+            search: None,
+            series: None,
+            chapter: ChapterRule::default(),
+            notes: String::new(),
+        };
+        let slug = "proporcion-de--hombre-por-cada--mujeres_1742793208303";
+        let series_json = serde_json::json!({
+            "_id": slug,
+            "real_id": slug,
+            "name_esp": "Serie de prueba",
+            "chapters": [
+                {
+                    "chapter": 1,
+                    "link": format!("https://manhwaweb.com/leer/{slug}-1"),
+                    "versions": [{ "link": format!("https://manhwaweb.com/leer/{slug}-1_01") }]
+                },
+                {
+                    "chapter": 10.1,
+                    "link": format!("https://manhwaweb.com/leer/{slug}-10.1"),
+                    "versions": [{ "link": format!("https://manhwaweb.com/leer/{slug}-10.1") }]
+                },
+                {
+                    "chapter": 23,
+                    "versions": [{ "link": format!("https://manhwaweb.com/leer/{slug}-23_01") }]
+                },
+                {
+                    "chapter": 24,
+                    "link": format!("https://manhwaweb.com/leer/{slug}-24_01")
+                }
+            ]
+        });
+
+        let detail = parse_series_json(
+            &series_json,
+            slug,
+            &format!("https://api.manhwaweb.com/manhwa/see/{slug}"),
+            &api,
+            &script,
+        );
+
+        assert_eq!(detail.chapters.len(), 4);
+        assert_eq!(
+            detail.chapters[0].url,
+            format!("https://api.manhwaweb.com/chapters/see_new/{slug}-1_01")
+        );
+        assert_eq!(
+            detail.chapters[1].url,
+            format!("https://api.manhwaweb.com/chapters/see_new/{slug}-10.1")
+        );
+        assert_eq!(
+            detail.chapters[2].url,
+            format!("https://api.manhwaweb.com/chapters/see_new/{slug}-23_01")
+        );
+        assert_eq!(
+            detail.chapters[3].url,
+            format!("https://api.manhwaweb.com/chapters/see_new/{slug}-24_01")
         );
     }
 }

@@ -57,11 +57,17 @@ pub fn is_safe_segment(seg: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
 }
 
-/// Resolve a relative offline path like `s_abc123/c_def456/p0001.jpg` or `s_abc123/cover.jpg`
+/// Resolve a relative offline path like `s_abc123/c_def456/p0001.jpg`,
+/// `s_abc123/cover.jpg`, or `s_abc123/c_def456/motion/p001_bg.webp`
 /// strictly inside `downloads_root`.
 pub fn resolve_offline_asset(downloads_root: &Path, rel_path: &str) -> Option<PathBuf> {
     let parts: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
-    if parts.len() < 2 || parts.len() > 3 {
+    let valid_depth = match parts.len() {
+        2 | 3 => true,
+        4 => parts[2] == "motion",
+        _ => false,
+    };
+    if !valid_depth {
         return None;
     }
     if !parts.iter().all(|seg| is_safe_segment(seg)) {
@@ -158,6 +164,168 @@ async fn fetch_image_bytes(
     }
     let ext = ext_from_content_type_or_bytes(&ctype, &bytes);
     Ok((bytes, ext))
+}
+
+pub fn has_motion_timeline(downloads_root: &Path, entry: &DownloadedChapter) -> bool {
+    resolve_offline_asset(
+        downloads_root,
+        &format!("{}/motion/timeline.json", entry.rel_dir),
+    )
+    .map(|p| p.exists())
+    .unwrap_or(false)
+}
+
+pub fn resolve_chapter_dir(downloads_root: &Path, entry: &DownloadedChapter) -> Option<PathBuf> {
+    resolve_offline_asset(downloads_root, &entry.rel_dir)
+}
+
+pub fn load_offline_default_mode(
+    downloads_root: &Path,
+    entry: &DownloadedChapter,
+) -> Option<String> {
+    let content_path =
+        resolve_offline_asset(downloads_root, &format!("{}/content.json", entry.rel_dir))?;
+    let raw = fs::read_to_string(content_path).ok()?;
+    let parsed: OfflineChapterFile = serde_json::from_str(&raw).ok()?;
+    match parsed {
+        OfflineChapterFile::Images { default_mode, .. } => Some(default_mode),
+        OfflineChapterFile::Text { .. } => None,
+    }
+}
+
+pub fn select_analyzer_mode(
+    downloads_root: &Path,
+    entry: &DownloadedChapter,
+) -> Result<&'static str, String> {
+    use crate::models::ContentKind;
+    if entry.content_type != "images" || entry.series.kind == ContentKind::Novel {
+        return Err(
+            "El Modo Cine solo está disponible para manga y manhwa (capítulos con imágenes)."
+                .to_string(),
+        );
+    }
+    let mode = match entry.series.kind {
+        ContentKind::Manhwa => "webtoon",
+        ContentKind::Manga => "manga",
+        ContentKind::Mixed => {
+            let default_mode = load_offline_default_mode(downloads_root, entry)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if default_mode == "webtoon" {
+                "webtoon"
+            } else {
+                "manga"
+            }
+        }
+        ContentKind::Novel => unreachable!(),
+    };
+    Ok(mode)
+}
+
+fn find_sidecar_executable() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let exe_name = "yomiori-motion-analyzer.exe";
+    #[cfg(not(target_os = "windows"))]
+    let exe_name = "yomiori-motion-analyzer";
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join(exe_name));
+            // macOS .app bundle: Contents/MacOS/<app> -> Contents/Resources/
+            if let Some(contents_dir) = parent.parent() {
+                candidates.push(contents_dir.join("Resources").join(exe_name));
+            }
+        }
+    }
+
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
+pub fn resolve_analyzer_command(mode: &str) -> Option<(PathBuf, Vec<String>)> {
+    // 1. Prefer bundled standalone sidecar binary (end-user installations)
+    if let Some(sidecar) = find_sidecar_executable() {
+        return Some((sidecar, vec!["--mode".to_string(), mode.to_string()]));
+    }
+
+    // 2. Fallback to local Python script + .venv (development workflow)
+    let script_name = if mode == "manga" {
+        "analyze_manga.py"
+    } else {
+        "analyze_chapter.py"
+    };
+
+    let mut base_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        base_dirs.push(cwd);
+    }
+    base_dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            base_dirs.push(parent.to_path_buf());
+        }
+    }
+
+    for base in base_dirs {
+        let script = base
+            .join("scripts")
+            .join("motion_analyzer")
+            .join(script_name);
+        if script.exists() {
+            let venv_win = base
+                .join("scripts")
+                .join("motion_analyzer")
+                .join(".venv")
+                .join("Scripts")
+                .join("python.exe");
+            if venv_win.exists() {
+                return Some((
+                    venv_win,
+                    vec!["-u".to_string(), script.to_string_lossy().into_owned()],
+                ));
+            }
+            let venv_unix = base
+                .join("scripts")
+                .join("motion_analyzer")
+                .join(".venv")
+                .join("bin")
+                .join("python");
+            if venv_unix.exists() {
+                return Some((
+                    venv_unix,
+                    vec!["-u".to_string(), script.to_string_lossy().into_owned()],
+                ));
+            }
+            #[cfg(target_os = "windows")]
+            let fallback_py = PathBuf::from("python");
+            #[cfg(not(target_os = "windows"))]
+            let fallback_py = PathBuf::from("python3");
+            return Some((
+                fallback_py,
+                vec!["-u".to_string(), script.to_string_lossy().into_owned()],
+            ));
+        }
+    }
+    None
+}
+
+pub fn load_motion_timeline(
+    downloads_root: &Path,
+    entry: &DownloadedChapter,
+) -> Option<serde_json::Value> {
+    let tl_path = resolve_offline_asset(
+        downloads_root,
+        &format!("{}/motion/timeline.json", entry.rel_dir),
+    )?;
+    let raw = fs::read_to_string(tl_path).ok()?;
+    let mut val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "offlineBase".to_string(),
+            serde_json::Value::String(entry.rel_dir.clone()),
+        );
+    }
+    Some(val)
 }
 
 pub fn load_offline_chapter(
@@ -360,6 +528,9 @@ mod tests {
         let root = Path::new("/tmp/yomiori-dl");
         assert!(resolve_offline_asset(root, "s_1234/c_5678/p0001.jpg").is_some());
         assert!(resolve_offline_asset(root, "s_1234/cover.png").is_some());
+        assert!(resolve_offline_asset(root, "s_1234/c_5678/motion/p001_bg.webp").is_some());
+        assert!(resolve_offline_asset(root, "s_1234/c_5678/other/p001.webp").is_none());
+        assert!(resolve_offline_asset(root, "s_1234/c_5678/motion/../secret.json").is_none());
         assert!(resolve_offline_asset(root, "../evil/p0001.jpg").is_none());
         assert!(resolve_offline_asset(root, "s_1234/../secret.json").is_none());
         assert!(resolve_offline_asset(root, "onlyone").is_none());

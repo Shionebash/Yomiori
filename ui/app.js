@@ -39,10 +39,13 @@ const appState = {
   ratingFilter: "all",
   activeLangs: ["es", "en"],
   batchDownloading: false,
+  motionReady: new Set(),
+  motionJobs: new Map(),
   seq: {
     search: 0,
     detail: 0,
     chapter: 0,
+    readerRender: 0,
   },
   currentDetail: null,
   detailFilter: {
@@ -63,6 +66,7 @@ const appState = {
     fontSize: 19,
     novelTheme: "dark",
     readerTheme: "auto",
+    motionPlayer: null,
   },
 };
 
@@ -187,6 +191,74 @@ function formatBytes(bytes = 0) {
 function isChapterDownloaded(sourceId, chapterId) {
   const list = appState.data?.downloads || [];
   return list.some((d) => d.source_id === sourceId && d.chapter_id === chapterId);
+}
+
+function motionChapterKey(sourceId, chapterId) {
+  return `${sourceId}::${chapterId}`;
+}
+
+function isChapterMotionReady(sourceId, chapterId) {
+  return appState.motionReady.has(motionChapterKey(sourceId, chapterId));
+}
+
+function renderMotionProgressMarkup(key) {
+  const job = appState.motionJobs.get(key);
+  if (!job || (!job.running && !job.error)) return "";
+  if (job.error) {
+    return `<div class="motion-job-progress is-error" data-motion-progress="${escapeHtml(key)}">
+      <span class="motion-job-text">Error Cine: ${escapeHtml(job.error)}</span>
+    </div>`;
+  }
+  const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
+  return `<div class="motion-job-progress" data-motion-progress="${escapeHtml(key)}">
+    <div class="motion-job-head">
+      <span class="motion-job-text">${escapeHtml(job.message || "Analizando capítulo…")}</span>
+      <span class="motion-job-pct">${pct}%</span>
+    </div>
+    <div class="motion-job-track"><div class="motion-job-fill" style="width:${pct}%"></div></div>
+  </div>`;
+}
+
+async function runMotionAnalysisForChapter(sourceId, chapterId, chapterTitle) {
+  const key = motionChapterKey(sourceId, chapterId);
+  if (appState.motionJobs.get(key)?.running) return;
+  appState.motionJobs.set(key, {
+    running: true,
+    percent: 2,
+    message: "Iniciando analizador de paneles…",
+    error: null,
+  });
+  if (appState.activeView === "downloads") renderDownloads();
+  if (appState.activeView === "detail" && appState.currentDetail) renderSeriesDetail(appState.currentDetail);
+
+  try {
+    await invoke("analyze_chapter_motion", { sourceId, chapterId });
+    appState.motionReady.add(key);
+    appState.motionJobs.delete(key);
+    showToast(`Modo Cine listo para "${chapterTitle || "el capítulo"}".`, "ready");
+  } catch (err) {
+    appState.motionJobs.set(key, {
+      running: false,
+      percent: 0,
+      message: "Error durante el análisis",
+      error: String(err),
+    });
+    showToast(`No se pudo preparar Modo Cine: ${err}`);
+  }
+
+  if (appState.activeView === "downloads") renderDownloads();
+  if (appState.activeView === "detail" && appState.currentDetail) renderSeriesDetail(appState.currentDetail);
+  const readerOpen = !document.getElementById("reader-overlay").classList.contains("hidden");
+  const activeCh = appState.reader.chapters?.[appState.reader.chapterIndex];
+  if (
+    readerOpen &&
+    appState.reader.mode === "motion" &&
+    activeCh &&
+    motionChapterKey(activeCh.source_id, activeCh.id) === key &&
+    appState.motionReady.has(key)
+  ) {
+    renderReaderContent();
+  }
 }
 
 function kindMeta(kind = "manga") {
@@ -399,13 +471,21 @@ function expandLangCodes() {
 async function refreshState() {
   appState.data = await invoke("get_app_state");
   appState.sources = await invoke("list_sources");
+  try {
+    const readyKeys = await invoke("list_motion_ready_chapters");
+    appState.motionReady = new Set(Array.isArray(readyKeys) ? readyKeys : []);
+  } catch (_) {
+    // Keep existing set if command unavailable
+  }
 
   applyTheme(
     appState.data.settings.theme || "dark",
     appState.data.settings.custom_colors || {},
     appState.data.settings.reader_theme || "auto"
   );
-  appState.reader.mode = appState.data.settings.default_manga_mode || "webtoon";
+  if (!appState.reader.userSwitchedMode) {
+    appState.reader.mode = appState.data.settings.default_manga_mode || "webtoon";
+  }
   appState.reader.fontSize = appState.data.settings.novel_font_size || 19;
   appState.reader.novelTheme = appState.data.settings.novel_theme || "dark";
 
@@ -549,6 +629,7 @@ function renderCardsGrid(container, items, emptyText, emptyKind = "no-results") 
 
 function renderLibrary() {
   const grid = document.getElementById("library-grid");
+  const footer = document.getElementById("library-info-footer");
   const items = (appState.data?.library || []).map((l) => l.series);
   renderCardsGrid(
     grid,
@@ -556,6 +637,7 @@ function renderLibrary() {
     "Tu biblioteca está vacía. Abre cualquier manga, manhwa o novela y pulsa 'Guardar en Biblioteca'.",
     "empty-library"
   );
+  if (footer) footer.classList.toggle("hidden", items.length === 0);
 }
 
 function renderDownloads() {
@@ -597,46 +679,91 @@ function renderDownloads() {
       const cover = g.series.cover_url
         ? `<img class="download-cover-thumb" src="${proxyImg(g.series.cover_url, safeOrigin(g.series.url))}" alt="${escapeHtml(g.series.title)}" loading="lazy" />`
         : `<div class="download-cover-thumb"></div>`;
+      const chaptersHtml = g.chapters
+        .map((d, chIdx) => {
+          const isImages = d.content_type === "images" && g.series.kind !== "novel";
+          const mKey = motionChapterKey(d.source_id, d.chapter_id);
+          const ready = isImages && isChapterMotionReady(d.source_id, d.chapter_id);
+          const job = appState.motionJobs.get(mKey);
+          const running = Boolean(job?.running);
+          let motionControls = "";
+          if (isImages) {
+            if (running) {
+              motionControls = `<button type="button" class="btn-motion-chapter is-running" disabled>🎬 ${job.percent || 0}%</button>`;
+            } else if (ready) {
+              motionControls = `
+                <button type="button" class="btn-motion-chapter is-ready" data-dl-open-cine="${idx}:${chIdx}" title="Abrir directamente en Modo Cine">✓ Cine listo</button>
+                <button type="button" class="btn-ghost btn-xs" data-dl-analyze-cine="${idx}:${chIdx}" title="Volver a analizar secuencia animada">↻</button>
+              `;
+            } else {
+              motionControls = `<button type="button" class="btn-motion-chapter" data-dl-analyze-cine="${idx}:${chIdx}" title="Analizar paneles y globos para Modo Cine">🎬 Preparar Cine</button>`;
+            }
+          }
+          return `
+            <div class="download-chapter-item">
+              <div class="download-chapter-row">
+                <div class="download-chapter-meta">
+                  <span class="download-chapter-title">${escapeHtml(d.chapter_title)}</span>
+                  <span class="download-chapter-sub">${escapeHtml(d.source_name)} · ${d.page_count} ${isImages ? "págs" : "párrafos"} · ${formatBytes(d.size_bytes || 0)}</span>
+                </div>
+                <div class="chapter-actions">
+                  ${motionControls}
+                  <button type="button" class="btn-ghost btn-xs" data-dl-open-ch="${idx}:${chIdx}">Leer →</button>
+                </div>
+              </div>
+              ${renderMotionProgressMarkup(mKey)}
+            </div>
+          `;
+        })
+        .join("");
+
       return `
         <div class="download-series-card">
-          <div class="download-series-left">
-            ${cover}
-            <div>
-              <div class="chapter-main">${escapeHtml(g.series.title)}</div>
-              <div class="chapter-sub">
-                ${g.chapters.length} capítulo${g.chapters.length === 1 ? "" : "s"} offline · ${formatBytes(g.bytes)}
+          <div class="download-series-header">
+            <div class="download-series-left">
+              ${cover}
+              <div>
+                <div class="chapter-main">${escapeHtml(g.series.title)}</div>
+                <div class="chapter-sub">
+                  ${g.chapters.length} capítulo${g.chapters.length === 1 ? "" : "s"} offline · ${formatBytes(g.bytes)}
+                </div>
               </div>
             </div>
+            <div class="btn-row">
+              <button class="btn-primary btn-sm" data-open-offline="${idx}">Abrir offline</button>
+              <button class="btn-danger btn-sm" data-del-offline-series="${escapeHtml(g.seriesKey)}">Eliminar</button>
+            </div>
           </div>
-          <div class="btn-row">
-            <button class="btn-primary btn-sm" data-open-offline="${idx}">Abrir offline</button>
-            <button class="btn-danger btn-sm" data-del-offline-series="${escapeHtml(g.seriesKey)}">Eliminar</button>
+          <div class="download-chapters-list">
+            ${chaptersHtml}
           </div>
         </div>
       `;
     })
     .join("");
 
+  const buildOfflineDetail = (g) => ({
+    summary: g.series,
+    chapters: g.chapters.map((d) => ({
+      id: d.chapter_id,
+      source_id: d.source_id,
+      source_name: d.source_name,
+      title: d.chapter_title,
+      number: null,
+      language: d.language,
+      url: d.chapter_url,
+      published_at: "Guardado offline",
+      scanlation_group: null,
+      external_url: null,
+    })),
+    source_errors: [],
+  });
+
   listEl.querySelectorAll("[data-open-offline]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const g = groupArr[Number(btn.dataset.openOffline)];
       if (!g) return;
-      const offlineDetail = {
-        summary: g.series,
-        chapters: g.chapters.map((d) => ({
-          id: d.chapter_id,
-          source_id: d.source_id,
-          source_name: d.source_name,
-          title: d.chapter_title,
-          number: null,
-          language: d.language,
-          url: d.chapter_url,
-          published_at: "Guardado offline",
-          scanlation_group: null,
-          external_url: null,
-        })),
-        source_errors: [],
-      };
+      const offlineDetail = buildOfflineDetail(g);
       appState.currentDetail = offlineDetail;
       appState.detailFilter = { source: "all", lang: "all", sortAsc: false };
       switchView("detail");
@@ -644,6 +771,38 @@ function renderDownloads() {
         ? "✓ En Biblioteca"
         : "Guardar en Biblioteca";
       renderSeriesDetail(offlineDetail);
+    });
+  });
+
+  listEl.querySelectorAll("[data-dl-open-ch]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const [gIdx, cIdx] = btn.dataset.dlOpenCh.split(":").map(Number);
+      const g = groupArr[gIdx];
+      if (!g) return;
+      const detail = buildOfflineDetail(g);
+      appState.currentDetail = detail;
+      openChapter(detail.chapters[cIdx]);
+    });
+  });
+
+  listEl.querySelectorAll("[data-dl-open-cine]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const [gIdx, cIdx] = btn.dataset.dlOpenCine.split(":").map(Number);
+      const g = groupArr[gIdx];
+      if (!g) return;
+      const detail = buildOfflineDetail(g);
+      appState.currentDetail = detail;
+      openChapter(detail.chapters[cIdx], { preferredMode: "motion" });
+    });
+  });
+
+  listEl.querySelectorAll("[data-dl-analyze-cine]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const [gIdx, cIdx] = btn.dataset.dlAnalyzeCine.split(":").map(Number);
+      const g = groupArr[gIdx];
+      const d = g?.chapters?.[cIdx];
+      if (!d) return;
+      runMotionAnalysisForChapter(d.source_id, d.chapter_id, d.chapter_title);
     });
   });
 
@@ -665,11 +824,14 @@ function renderDownloads() {
 
 function renderHistory() {
   const list = document.getElementById("history-list");
+  const footer = document.getElementById("history-info-footer");
   const entries = appState.data?.history || [];
   if (entries.length === 0) {
     list.innerHTML = renderMascotState("empty-history", "Aún no has leído ningún capítulo.");
+    if (footer) footer.classList.add("hidden");
     return;
   }
+  if (footer) footer.classList.remove("hidden");
 
   list.innerHTML = entries
     .map(
@@ -856,24 +1018,39 @@ function renderSeriesDetail(detail) {
               ch.scanlation_group.toLowerCase() !== srcName.toLowerCase();
             const isExternal = Boolean(ch.external_url);
             const downloaded = !isExternal && isChapterDownloaded(ch.source_id, ch.id);
+            const canMotion = downloaded && summary.kind !== "novel";
+            const mKey = motionChapterKey(ch.source_id, ch.id);
+            const motionReady = canMotion && isChapterMotionReady(ch.source_id, ch.id);
+            const motionJob = canMotion ? appState.motionJobs.get(mKey) : null;
+            const motionBtnHtml = !canMotion
+              ? ""
+              : motionJob?.running
+                ? `<button type="button" class="btn-motion-chapter is-running" data-motion-idx="${idx}" disabled>🎬 ${motionJob.percent || 0}%</button>`
+                : motionReady
+                  ? `<button type="button" class="btn-motion-chapter is-ready" data-motion-open-idx="${idx}" title="Abrir en Modo Cine">✓ Cine</button>`
+                  : `<button type="button" class="btn-motion-chapter" data-motion-idx="${idx}" title="Preparar secuencia animada (Modo Cine)">🎬 Cine</button>`;
             const actionPill = isExternal
               ? `<span class="tag-pill chapter-external">Externo ↗</span>`
               : `<div class="chapter-actions">
+                  ${motionBtnHtml}
                   <button type="button" class="btn-dl-chapter ${downloaded ? "is-downloaded" : ""}" data-dl-idx="${idx}" title="${downloaded ? "Guardado offline (clic para eliminar)" : "Descargar para leer offline"}">${downloaded ? "✓ Offline" : "⬇"}</button>
                   <span class="tag-pill">${readSet.has(ch.id) ? "Leído" : "Leer →"}</span>
                 </div>`;
             return `
-          <div class="chapter-row ${readSet.has(ch.id) ? "read" : ""}" data-ch-idx="${idx}">
-            <div>
-              <div class="chapter-main">${escapeHtml(ch.title)}</div>
-              <div class="chapter-sub">
-                <span class="ch-source-tag">${escapeHtml(srcName)}</span>
-                <span class="ch-lang-tag">${escapeHtml((ch.language || "").toUpperCase())}</span>
-                ${showGroup ? ` · ${escapeHtml(ch.scanlation_group)}` : ""}
-                ${ch.published_at ? ` · ${escapeHtml(ch.published_at)}` : ""}
+          <div class="chapter-row-wrap">
+            <div class="chapter-row ${readSet.has(ch.id) ? "read" : ""}" data-ch-idx="${idx}">
+              <div>
+                <div class="chapter-main">${escapeHtml(ch.title)}</div>
+                <div class="chapter-sub">
+                  <span class="ch-source-tag">${escapeHtml(srcName)}</span>
+                  <span class="ch-lang-tag">${escapeHtml((ch.language || "").toUpperCase())}</span>
+                  ${showGroup ? ` · ${escapeHtml(ch.scanlation_group)}` : ""}
+                  ${ch.published_at ? ` · ${escapeHtml(ch.published_at)}` : ""}
+                </div>
               </div>
+              ${actionPill}
             </div>
-            ${actionPill}
+            ${canMotion ? renderMotionProgressMarkup(mKey) : ""}
           </div>
         `;
           })
@@ -999,6 +1176,24 @@ function renderSeriesDetail(detail) {
     });
   });
 
+  container.querySelectorAll("[data-motion-idx]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const ch = visibleChapters[Number(btn.dataset.motionIdx)];
+      if (!ch) return;
+      runMotionAnalysisForChapter(ch.source_id, ch.id, ch.title);
+    });
+  });
+
+  container.querySelectorAll("[data-motion-open-idx]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const ch = visibleChapters[Number(btn.dataset.motionOpenIdx)];
+      if (!ch) return;
+      openChapter(ch, { preferredMode: "motion" });
+    });
+  });
+
   const dlVisibleBtn = document.getElementById("btn-download-visible");
   if (dlVisibleBtn) {
     dlVisibleBtn.addEventListener("click", async () => {
@@ -1044,7 +1239,7 @@ function renderSeriesDetail(detail) {
   }
 }
 
-async function openChapter(ch) {
+async function openChapter(ch, opts = {}) {
   const detail = appState.currentDetail;
   if (!detail || !ch) return;
 
@@ -1070,7 +1265,12 @@ async function openChapter(ch) {
 
   appState.reader.series = detail.summary;
   appState.reader.chapters = track;
-  appState.reader.userSwitchedMode = false;
+  if (opts.preferredMode) {
+    appState.reader.mode = opts.preferredMode;
+    appState.reader.userSwitchedMode = true;
+  } else {
+    appState.reader.userSwitchedMode = false;
+  }
   openChapterAt(idx >= 0 ? idx : 0);
 }
 
@@ -1093,6 +1293,7 @@ async function openChapterAt(index) {
     ch.language || ""
   ).toUpperCase()})${offlineTag}`;
   syncReaderDownloadBtn();
+  destroyMotionPlayer();
   document.getElementById("reader-stage").innerHTML = renderMascotState("loading", "Cargando capítulo limpio…");
 
   try {
@@ -1124,11 +1325,21 @@ async function openChapterAt(index) {
   }
 }
 
-function renderReaderContent() {
+function destroyMotionPlayer() {
+  if (appState.reader.motionPlayer) {
+    appState.reader.motionPlayer.destroy();
+    appState.reader.motionPlayer = null;
+  }
+}
+
+async function renderReaderContent() {
   const stage = document.getElementById("reader-stage");
   const content = appState.reader.content;
   const mangaControls = document.getElementById("reader-manga-controls");
   const novelControls = document.getElementById("reader-novel-controls");
+
+  destroyMotionPlayer();
+  stage.classList.remove("is-motion-mode", "is-novel-dark", "is-novel-sepia", "is-novel-paper");
 
   if (!content) return;
   stage.scrollTop = 0;
@@ -1138,6 +1349,7 @@ function renderReaderContent() {
     novelControls.classList.remove("hidden");
     document.getElementById("novel-font-label").textContent = `${appState.reader.fontSize}px`;
     document.getElementById("novel-theme-select").value = appState.reader.novelTheme;
+    stage.classList.add(`is-novel-${appState.reader.novelTheme}`);
 
     const paras = (content.paragraphs || [])
       .map((p) => `<p>${escapeHtml(p)}</p>`)
@@ -1161,10 +1373,89 @@ function renderReaderContent() {
   const pages = content.pages || [];
   document.getElementById("btn-mode-webtoon").classList.toggle("active", appState.reader.mode === "webtoon");
   document.getElementById("btn-mode-paged").classList.toggle("active", appState.reader.mode === "paged");
+  document.getElementById("btn-mode-motion")?.classList.toggle("active", appState.reader.mode === "motion");
+  document.getElementById("reader-width-wrap")?.classList.toggle("hidden", appState.reader.mode !== "webtoon");
 
   if (pages.length === 0) {
     document.getElementById("reader-page-counter").textContent = "0 / 0";
     stage.innerHTML = renderMascotState("no-results", "No se encontraron páginas de imagen para este capítulo.");
+    return;
+  }
+
+  if (appState.reader.mode === "motion") {
+    const ch = appState.reader.chapters?.[appState.reader.chapterIndex];
+    const renderSeq = appState.seq.chapter;
+    const myRenderSeq = ++appState.seq.readerRender;
+    stage.innerHTML = renderMascotState("loading", "Cargando secuencia animada…");
+    let timeline = null;
+    if (ch) {
+      try {
+        timeline = await invoke("get_motion_timeline", {
+          sourceId: ch.source_id,
+          chapterId: ch.id,
+        });
+      } catch (err) {
+        console.warn("get_motion_timeline error:", err);
+      }
+    }
+    if (
+      myRenderSeq !== appState.seq.readerRender ||
+      renderSeq !== appState.seq.chapter ||
+      appState.reader.mode !== "motion"
+    ) {
+      return;
+    }
+
+    if (!timeline || !Array.isArray(timeline.panels) || timeline.panels.length === 0) {
+      const downloaded = ch && isChapterDownloaded(ch.source_id, ch.id);
+      const mKey = ch ? motionChapterKey(ch.source_id, ch.id) : "";
+      const job = mKey ? appState.motionJobs.get(mKey) : null;
+      document.getElementById("reader-page-counter").textContent = job?.running ? `${job.percent || 0}%` : "Sin análisis";
+      stage.innerHTML = `
+        <div class="motion-empty-state">
+          ${renderMascotState(job?.running ? "loading" : "ready", job?.running ? "Preparando secuencia animada…" : "Este capítulo todavía no tiene secuencia animada.")}
+          <p class="motion-empty-hint">
+            ${
+              downloaded
+                ? "Puedes preparar el Modo Cine ahora mismo para detectar paneles y globos de diálogo."
+                : "Descarga primero el capítulo con ⬇ Offline y luego prepara su secuencia animada."
+            }
+          </p>
+          ${mKey ? renderMotionProgressMarkup(mKey) : ""}
+          <div class="btn-row">
+            ${
+              downloaded && !job?.running
+                ? `<button class="btn-primary btn-sm" id="btn-motion-prepare-now">🎬 Preparar Modo Cine ahora</button>`
+                : ""
+            }
+            <button class="btn-ghost btn-sm" id="btn-motion-back-webtoon">Volver a Webtoon</button>
+          </div>
+        </div>
+      `;
+      document.getElementById("btn-motion-prepare-now")?.addEventListener("click", () => {
+        if (!ch) return;
+        runMotionAnalysisForChapter(ch.source_id, ch.id, ch.title);
+        renderReaderContent();
+      });
+      document.getElementById("btn-motion-back-webtoon")?.addEventListener("click", () => {
+        appState.reader.mode = "webtoon";
+        renderReaderContent();
+      });
+      return;
+    }
+
+    stage.classList.add("is-motion-mode");
+    const offlineBase = timeline.offlineBase || "";
+    document.getElementById("reader-page-counter").textContent = `1 / ${timeline.panels.length}`;
+    destroyMotionPlayer();
+    appState.reader.motionPlayer = new window.YomioriMotionPlayer({
+      container: stage,
+      timeline,
+      resolveImgUrl: (relSrc) => proxyImg(`offline://${offlineBase}/${relSrc}`, ""),
+      onPanelChange: (panel) => {
+        document.getElementById("reader-page-counter").textContent = `${panel.index} / ${timeline.panels.length}`;
+      },
+    });
     return;
   }
 
@@ -1782,6 +2073,7 @@ function bindEvents() {
 
   // Reader events
   document.getElementById("btn-reader-close").addEventListener("click", () => {
+    destroyMotionPlayer();
     document.getElementById("reader-overlay").classList.add("hidden");
   });
   document.getElementById("btn-mode-webtoon").addEventListener("click", () => {
@@ -1791,6 +2083,11 @@ function bindEvents() {
   });
   document.getElementById("btn-mode-paged").addEventListener("click", () => {
     appState.reader.mode = "paged";
+    appState.reader.userSwitchedMode = true;
+    renderReaderContent();
+  });
+  document.getElementById("btn-mode-motion")?.addEventListener("click", () => {
+    appState.reader.mode = "motion";
     appState.reader.userSwitchedMode = true;
     renderReaderContent();
   });
@@ -1834,7 +2131,32 @@ function bindEvents() {
     const readerOpen = !document.getElementById("reader-overlay").classList.contains("hidden");
     if (!readerOpen) return;
     if (e.key === "Escape") {
+      destroyMotionPlayer();
       document.getElementById("reader-overlay").classList.add("hidden");
+      return;
+    }
+    const targetTag = e.target?.tagName;
+    if (
+      targetTag === "INPUT" ||
+      targetTag === "SELECT" ||
+      targetTag === "TEXTAREA" ||
+      e.target?.isContentEditable
+    ) {
+      return;
+    }
+    if (appState.reader.mode === "motion" && appState.reader.motionPlayer) {
+      if (e.code === "Space") {
+        e.preventDefault();
+        appState.reader.motionPlayer.togglePlay();
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        if (e.shiftKey) appState.reader.motionPlayer.stepPanel(1);
+        else appState.reader.motionPlayer.stepBeat(1);
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        if (e.shiftKey) appState.reader.motionPlayer.stepPanel(-1);
+        else appState.reader.motionPlayer.stepBeat(-1);
+      }
     } else if (e.key === "ArrowRight" && appState.reader.mode === "paged") {
       stepPage(1);
     } else if (e.key === "ArrowLeft" && appState.reader.mode === "paged") {
@@ -2007,6 +2329,47 @@ async function installUpdate() {
   }
 }
 
+function bindMotionProgress() {
+  const listen = window.__TAURI__?.event?.listen;
+  if (!listen) return;
+  listen("motion-progress", (event) => {
+    const payload = event?.payload;
+    if (!payload?.key) return;
+    const { key, percent, message, done, error } = payload;
+
+    if (done && !error) {
+      appState.motionReady.add(key);
+      appState.motionJobs.delete(key);
+      if (appState.activeView === "downloads") renderDownloads();
+      if (appState.activeView === "detail" && appState.currentDetail) renderSeriesDetail(appState.currentDetail);
+      return;
+    }
+
+    appState.motionJobs.set(key, {
+      running: !done,
+      percent: Number(percent) || 0,
+      message: message || "",
+      error: error || null,
+    });
+
+    // Live in-place DOM update for smooth progress without full list re-render
+    document.querySelectorAll(`[data-motion-progress="${CSS.escape(key)}"]`).forEach((box) => {
+      const txt = box.querySelector(".motion-job-text");
+      const pctEl = box.querySelector(".motion-job-pct");
+      const fill = box.querySelector(".motion-job-fill");
+      if (txt) txt.textContent = error ? `Error Cine: ${error}` : message || "Analizando…";
+      if (pctEl) pctEl.textContent = `${percent || 0}%`;
+      if (fill) fill.style.width = `${Math.max(0, Math.min(100, Number(percent) || 0))}%`;
+    });
+
+    document.querySelectorAll(".btn-motion-chapter.is-running").forEach((btn) => {
+      if (btn.closest(".download-chapter-item, .chapter-row-wrap")?.querySelector(`[data-motion-progress="${CSS.escape(key)}"]`)) {
+        btn.textContent = `🎬 ${percent || 0}%`;
+      }
+    });
+  });
+}
+
 function bindUpdateProgress() {
   const listen = window.__TAURI__?.event?.listen;
   if (!listen) return;
@@ -2065,6 +2428,7 @@ async function init() {
   }
   bindEvents();
   bindUpdateProgress();
+  bindMotionProgress();
   await loadAppVersion();
   await refreshState();
   await runSearch();

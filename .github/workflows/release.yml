@@ -18,15 +18,19 @@ jobs:
           - platform: windows-latest
             args: ''
             target: ''
+            triple: 'x86_64-pc-windows-msvc'
           - platform: macos-latest
             args: '--target aarch64-apple-darwin'
             target: 'aarch64-apple-darwin'
-          - platform: macos-latest
+            triple: 'aarch64-apple-darwin'
+          - platform: macos-15-intel
             args: '--target x86_64-apple-darwin'
             target: 'x86_64-apple-darwin'
+            triple: 'x86_64-apple-darwin'
           - platform: ubuntu-22.04
             args: ''
             target: ''
+            triple: 'x86_64-unknown-linux-gnu'
 
     runs-on: ${{ matrix.platform }}
 
@@ -47,6 +51,17 @@ jobs:
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
+
+      - name: Setup Python for Motion Analyzer sidecar
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build Motion Analyzer sidecar binary
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r scripts/motion_analyzer/requirements.txt pyinstaller
+          python scripts/motion_analyzer/build_sidecar.py --target ${{ matrix.triple }}
 
       - name: Build and publish signed Tauri release
         uses: tauri-apps/tauri-action@v0

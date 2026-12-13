@@ -28,6 +28,13 @@ local-library/
 node_modules/
 dist/
 
+# Python analyzer virtual environment, build artifacts & caches
+scripts/motion_analyzer/.venv/
+scripts/motion_analyzer/.build/
+binaries/yomiori-motion-analyzer*
+__pycache__/
+*.pyc
+
 # IDEs & editors
 .vscode/
 .idea/

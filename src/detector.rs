@@ -717,7 +717,7 @@ fn extract_trailing_slug(raw: &str) -> Option<String> {
     if let Ok(u) = Url::parse(trimmed) {
         return u
             .path_segments()
-            .and_then(|segs| segs.filter(|s| !s.is_empty()).last())
+            .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
             .map(|s| s.to_string());
     }
     trimmed
@@ -792,9 +792,9 @@ fn find_image_array_path(
     }
 }
 
-fn find_chapters_array<'a>(
-    val: &'a serde_json::Value,
-) -> Option<(String, &'a Vec<serde_json::Value>)> {
+fn find_chapters_array(
+    val: &serde_json::Value,
+) -> Option<(String, &Vec<serde_json::Value>)> {
     let obj = val.as_object()?;
     for key in ["chapters", "capitulos", "episodes", "data"] {
         if let Some(serde_json::Value::Array(arr)) = obj.get(key) {
@@ -1094,8 +1094,19 @@ async fn try_auto_discover_spa_api(
     let ch_count = chapters_arr.len();
     let first_ch_obj = chapters_arr.first()?.as_object()?;
 
-    let chapter_id_path = find_first_key(first_ch_obj, &["link", "slug", "id", "_id", "url"])
-        .unwrap_or_else(|| "id".into());
+    let first_version_link = first_ch_obj
+        .get("versions")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.iter().find_map(|item| item.get("link")?.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let chapter_id_path = if first_version_link.is_some() {
+        "versions.0.link".into()
+    } else {
+        find_first_key(first_ch_obj, &["link", "slug", "id", "_id", "url"])
+            .unwrap_or_else(|| "id".into())
+    };
     let chapter_number_path = find_first_key(first_ch_obj, &["chapter", "number", "numero", "num"]);
     let chapter_title_path = find_first_key(first_ch_obj, &["title", "name", "titulo"]);
 
@@ -1113,10 +1124,14 @@ async fn try_auto_discover_spa_api(
     };
 
     // 4. Probe chapter endpoint in background using first chapter's slug
-    let first_ch_raw_id = first_ch_obj
-        .get(&chapter_id_path)
-        .and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_i64().map(|n| n.to_string())))
-        .unwrap_or_default();
+    let first_ch_raw_id = if let Some(vlink) = first_version_link {
+        vlink.to_string()
+    } else {
+        first_ch_obj
+            .get(&chapter_id_path)
+            .and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_i64().map(|n| n.to_string())))
+            .unwrap_or_default()
+    };
     let first_ch_slug = extract_trailing_slug(&first_ch_raw_id).unwrap_or(first_ch_raw_id);
 
     let mut chapter_url_template = None;
