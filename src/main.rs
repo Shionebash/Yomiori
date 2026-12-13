@@ -1302,6 +1302,167 @@ async fn record_history(
         .await
 }
 
+#[tauri::command]
+async fn save_novel_progress(
+    ctx: State<'_, AppCtx>,
+    key: String,
+    series_key: String,
+    chapter_id: String,
+    progress: f32,
+    paragraph_index: usize,
+) -> Result<models::NovelProgress, String> {
+    ctx.store
+        .save_novel_progress(
+            key,
+            models::NovelProgress {
+                series_key,
+                chapter_id,
+                progress,
+                paragraph_index,
+                updated_at: String::new(),
+            },
+        )
+        .await
+}
+
+#[tauri::command]
+async fn upsert_novel_bookmark(
+    ctx: State<'_, AppCtx>,
+    bookmark: models::NovelBookmark,
+) -> Result<Vec<models::NovelBookmark>, String> {
+    ctx.store.upsert_novel_bookmark(bookmark).await
+}
+
+#[tauri::command]
+async fn delete_novel_bookmark(
+    ctx: State<'_, AppCtx>,
+    id: String,
+) -> Result<Vec<models::NovelBookmark>, String> {
+    ctx.store.delete_novel_bookmark(&id).await
+}
+
+#[derive(serde::Deserialize)]
+struct LlmParagraphInput {
+    index: usize,
+    text: String,
+}
+
+#[tauri::command]
+async fn analyze_novel_narration_llm(
+    endpoint: String,
+    model: String,
+    api_key: String,
+    paragraphs: Vec<LlmParagraphInput>,
+) -> Result<Vec<models::LlmNarrationCue>, String> {
+    let trimmed_endpoint = endpoint.trim();
+    if trimmed_endpoint.is_empty() {
+        return Err("Configura un endpoint LLM válido (ej. Ollama o API compatible con OpenAI).".into());
+    }
+    let parsed_url = url::Url::parse(trimmed_endpoint)
+        .map_err(|e| format!("URL de endpoint LLM inválida: {e}"))?;
+    if !matches!(parsed_url.scheme(), "http" | "https") {
+        return Err("El endpoint LLM debe usar http:// o https://.".into());
+    }
+    if paragraphs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let capped: Vec<LlmParagraphInput> = paragraphs.into_iter().take(12).collect();
+    let mut numbered = String::new();
+    for p in &capped {
+        let snippet: String = p.text.chars().take(600).collect();
+        numbered.push_str(&format!("[{}] {}\n", p.index, snippet));
+    }
+
+    let system_prompt = "You are a dramatic audiobook director. Analyze each numbered novel paragraph and return ONLY a JSON array of objects (no markdown, no explanation). Each object must have: {\"paragraph_index\": int, \"mood\": \"neutral\"|\"suspense\"|\"whisper\"|\"action\"|\"shout\"|\"sad\"|\"question\"|\"dialogue\", \"intensity\": 0.0-1.0, \"pause_before_ms\": 0-900, \"pause_after_ms\": 80-1100, \"rate_scale\": 0.72-1.25, \"pitch_scale\": 0.80-1.22, \"speaker\": null or short character/narrator tag}. Match suspense with slower rate, lower pitch, longer pauses; action with faster rate; whisper with low pitch/slow rate.";
+
+    let payload = serde_json::json!({
+        "model": if model.trim().is_empty() { "llama3.2" } else { model.trim() },
+        "temperature": 0.2,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": numbered }
+        ]
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(25))
+        .build()
+        .map_err(|e| format!("Error creando cliente HTTP para LLM: {e}"))?;
+
+    let mut req = client.post(parsed_url).json(&payload);
+    if !api_key.trim().is_empty() {
+        req = req.bearer_auth(api_key.trim());
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("No se pudo conectar con el endpoint LLM: {e}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let preview: String = body.chars().take(180).collect();
+        return Err(format!("El endpoint LLM devolvió HTTP {status}: {preview}"));
+    }
+
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Respuesta JSON inválida del LLM: {e}"))?;
+
+    let raw_content = json
+        .pointer("/choices/0/message/content")
+        .or_else(|| json.pointer("/message/content"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "El LLM no devolvió contenido en choices[0].message.content".to_string())?;
+
+    let cleaned = raw_content
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+
+    let json_slice = if let (Some(start), Some(end)) = (cleaned.find('['), cleaned.rfind(']')) {
+        &cleaned[start..=end]
+    } else {
+        cleaned
+    };
+
+    let mut cues: Vec<models::LlmNarrationCue> = serde_json::from_str(json_slice)
+        .map_err(|e| format!("No se pudo interpretar el JSON de prosodia del LLM: {e}"))?;
+
+    for cue in &mut cues {
+        cue.mood = match cue.mood.trim().to_lowercase().as_str() {
+            "suspense" | "whisper" | "action" | "shout" | "sad" | "question" | "dialogue" => {
+                cue.mood.trim().to_lowercase()
+            }
+            _ => "neutral".to_string(),
+        };
+        cue.intensity = if cue.intensity.is_finite() {
+            cue.intensity.clamp(0.0, 1.0)
+        } else {
+            0.7
+        };
+        cue.pause_before_ms = cue.pause_before_ms.min(1200);
+        cue.pause_after_ms = cue.pause_after_ms.clamp(60, 1400);
+        cue.rate_scale = if cue.rate_scale.is_finite() && cue.rate_scale > 0.0 {
+            cue.rate_scale.clamp(0.72, 1.28)
+        } else {
+            1.0
+        };
+        cue.pitch_scale = if cue.pitch_scale.is_finite() && cue.pitch_scale > 0.0 {
+            cue.pitch_scale.clamp(0.78, 1.24)
+        } else {
+            1.0
+        };
+    }
+
+    Ok(cues)
+}
+
 #[derive(serde::Serialize)]
 struct UpdateCheckResult {
     available: bool,
@@ -1558,6 +1719,10 @@ fn main() {
             update_settings,
             toggle_library,
             record_history,
+            save_novel_progress,
+            upsert_novel_bookmark,
+            delete_novel_bookmark,
+            analyze_novel_narration_llm,
             open_external_url,
             get_app_version,
             check_for_updates,

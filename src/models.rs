@@ -341,6 +341,46 @@ fn default_reader_theme() -> String {
     "auto".to_string()
 }
 
+fn default_novel_font_family() -> String {
+    "serif".to_string()
+}
+
+fn default_novel_line_height() -> f32 {
+    1.78
+}
+
+fn default_novel_paragraph_spacing() -> f32 {
+    1.05
+}
+
+fn default_novel_max_width() -> u32 {
+    66
+}
+
+fn default_novel_text_align() -> String {
+    "left".to_string()
+}
+
+fn default_novel_tts_rate() -> f32 {
+    1.0
+}
+
+fn default_novel_tts_expressiveness() -> String {
+    "dramatic".to_string()
+}
+
+fn default_novel_tts_language() -> String {
+    "auto".to_string()
+}
+
+fn default_novel_tts_llm_endpoint() -> String {
+    "http://127.0.0.1:11434/v1/chat/completions".to_string()
+}
+
+fn default_novel_tts_llm_model() -> String {
+    "llama3.2".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default = "default_languages")]
@@ -357,6 +397,52 @@ pub struct AppSettings {
     pub novel_font_size: u32,
     #[serde(default = "default_theme")]
     pub novel_theme: String,
+    #[serde(default = "default_novel_font_family")]
+    pub novel_font_family: String,
+    #[serde(default = "default_novel_line_height")]
+    pub novel_line_height: f32,
+    #[serde(default = "default_novel_paragraph_spacing")]
+    pub novel_paragraph_spacing: f32,
+    #[serde(default = "default_novel_max_width")]
+    pub novel_max_width: u32,
+    #[serde(default = "default_novel_text_align")]
+    pub novel_text_align: String,
+    #[serde(default)]
+    pub novel_text_indent: bool,
+    #[serde(default)]
+    pub novel_letter_spacing: f32,
+    #[serde(default)]
+    pub novel_word_spacing: f32,
+    #[serde(default)]
+    pub novel_dyslexia_mode: bool,
+    #[serde(default)]
+    pub novel_bionic_reading: bool,
+    #[serde(default)]
+    pub novel_reading_ruler: bool,
+    #[serde(default = "default_true")]
+    pub novel_immersive_scroll: bool,
+    #[serde(default = "default_novel_tts_rate")]
+    pub novel_tts_rate: f32,
+    #[serde(default = "default_novel_tts_expressiveness")]
+    pub novel_tts_expressiveness: String,
+    #[serde(default = "default_novel_tts_language")]
+    pub novel_tts_language: String,
+    #[serde(default)]
+    pub novel_tts_voice: Option<String>,
+    #[serde(default)]
+    pub novel_tts_dialogue_voice: Option<String>,
+    #[serde(default)]
+    pub novel_tts_voice_en: Option<String>,
+    #[serde(default)]
+    pub novel_tts_dialogue_voice_en: Option<String>,
+    #[serde(default)]
+    pub novel_tts_llm_enabled: bool,
+    #[serde(default = "default_novel_tts_llm_endpoint")]
+    pub novel_tts_llm_endpoint: String,
+    #[serde(default = "default_novel_tts_llm_model")]
+    pub novel_tts_llm_model: String,
+    #[serde(default)]
+    pub novel_tts_llm_api_key: String,
     #[serde(default)]
     pub local_folders: Vec<String>,
     #[serde(default)]
@@ -379,6 +465,29 @@ impl Default for AppSettings {
             default_manga_mode: default_manga_mode(),
             novel_font_size: default_novel_font_size(),
             novel_theme: default_theme(),
+            novel_font_family: default_novel_font_family(),
+            novel_line_height: default_novel_line_height(),
+            novel_paragraph_spacing: default_novel_paragraph_spacing(),
+            novel_max_width: default_novel_max_width(),
+            novel_text_align: default_novel_text_align(),
+            novel_text_indent: false,
+            novel_letter_spacing: 0.0,
+            novel_word_spacing: 0.0,
+            novel_dyslexia_mode: false,
+            novel_bionic_reading: false,
+            novel_reading_ruler: false,
+            novel_immersive_scroll: true,
+            novel_tts_rate: default_novel_tts_rate(),
+            novel_tts_expressiveness: default_novel_tts_expressiveness(),
+            novel_tts_language: default_novel_tts_language(),
+            novel_tts_voice: None,
+            novel_tts_dialogue_voice: None,
+            novel_tts_voice_en: None,
+            novel_tts_dialogue_voice_en: None,
+            novel_tts_llm_enabled: false,
+            novel_tts_llm_endpoint: default_novel_tts_llm_endpoint(),
+            novel_tts_llm_model: default_novel_tts_llm_model(),
+            novel_tts_llm_api_key: String::new(),
             local_folders: Vec::new(),
             disabled_builtins: Vec::new(),
             show_nsfw: false,
@@ -386,6 +495,48 @@ impl Default for AppSettings {
             show_external_chapters: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NovelProgress {
+    pub series_key: String,
+    pub chapter_id: String,
+    pub progress: f32,
+    pub paragraph_index: usize,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NovelBookmark {
+    pub id: String,
+    pub series_key: String,
+    pub series_title: String,
+    pub chapter_id: String,
+    pub chapter_title: String,
+    pub paragraph_index: usize,
+    pub excerpt: String,
+    #[serde(default)]
+    pub note: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmNarrationCue {
+    pub paragraph_index: usize,
+    #[serde(default)]
+    pub mood: String,
+    #[serde(default)]
+    pub intensity: f32,
+    #[serde(default)]
+    pub pause_before_ms: u32,
+    #[serde(default)]
+    pub pause_after_ms: u32,
+    #[serde(default)]
+    pub rate_scale: f32,
+    #[serde(default)]
+    pub pitch_scale: f32,
+    #[serde(default)]
+    pub speaker: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -427,4 +578,8 @@ pub struct AppStateData {
     pub source_link_cache: HashMap<String, CachedSourceLink>,
     #[serde(default)]
     pub downloads: Vec<DownloadedChapter>,
+    #[serde(default)]
+    pub novel_progress: HashMap<String, NovelProgress>,
+    #[serde(default)]
+    pub novel_bookmarks: Vec<NovelBookmark>,
 }

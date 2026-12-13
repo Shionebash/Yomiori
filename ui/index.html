@@ -7,7 +7,7 @@
   <link rel="icon" type="image/png" href="assets/logo.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Fraunces:opsz,wght@9..144,500;9..144,700&family=JetBrains+Mono:wght@400;500&family=Lexend:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -433,14 +433,11 @@
       </div>
 
       <div class="reader-controls hidden" id="reader-novel-controls">
-        <button id="btn-font-dec" class="btn-ghost btn-sm">A-</button>
-        <span class="page-counter" id="novel-font-label">19px</span>
-        <button id="btn-font-inc" class="btn-ghost btn-sm">A+</button>
-        <select id="novel-theme-select" class="select-input select-sm">
-          <option value="dark">Tinta Oscura</option>
-          <option value="sepia">Sepia</option>
-          <option value="paper">Papel Claro</option>
-        </select>
+        <span class="page-counter" id="novel-progress-chip">0%</span>
+        <button id="btn-novel-aa" class="btn-ghost btn-sm" title="Tipografía, espaciado y modo dislexia">Aa</button>
+        <button id="btn-novel-tts" class="btn-ghost btn-sm" title="Narrador expresivo (TTS)">🔊 Narrar</button>
+        <button id="btn-novel-search" class="btn-ghost btn-sm" title="Buscar en el capítulo (Ctrl+F)">⌕</button>
+        <button id="btn-novel-bookmarks" class="btn-ghost btn-sm" title="Marcadores y notas">🔖</button>
       </div>
 
       <div class="reader-bar-right">
@@ -456,12 +453,196 @@
       </div>
     </header>
 
+    <div class="novel-progress-track hidden" id="novel-progress-track">
+      <div class="novel-progress-fill" id="novel-progress-fill"></div>
+    </div>
+
+    <div class="novel-reading-ruler hidden" id="novel-reading-ruler" aria-hidden="true"></div>
+
+    <!-- Popover Aa: Tipografía y Accesibilidad -->
+    <section class="novel-popover hidden" id="novel-aa-popover" aria-label="Ajustes de lectura de novela">
+      <div class="novel-pop-section">
+        <div class="novel-pop-label">Tema de lectura</div>
+        <div class="novel-swatches" id="novel-theme-swatches">
+          <button type="button" class="novel-swatch" data-theme="dark" title="Tinta Oscura">Oscuro</button>
+          <button type="button" class="novel-swatch" data-theme="amoled" title="Negro AMOLED">AMOLED</button>
+          <button type="button" class="novel-swatch" data-theme="sepia" title="Sepia">Sepia</button>
+          <button type="button" class="novel-swatch" data-theme="cream" title="Crema suave (bajo deslumbramiento)">Crema</button>
+          <button type="button" class="novel-swatch" data-theme="sage" title="Menta suave">Menta</button>
+          <button type="button" class="novel-swatch" data-theme="paper" title="Papel Claro">Papel</button>
+        </div>
+      </div>
+
+      <div class="novel-pop-section">
+        <label class="novel-pop-row">
+          <span>Fuente</span>
+          <select id="novel-opt-font-family" class="select-input select-sm">
+            <option value="serif">Fraunces (Serif)</option>
+            <option value="sans">Plus Jakarta (Sans)</option>
+            <option value="atkinson">Atkinson Hyperlegible</option>
+            <option value="lexend">Lexend (Lectura fluida)</option>
+            <option value="opendyslexic">OpenDyslexic (Dislexia)</option>
+            <option value="mono">JetBrains Mono</option>
+          </select>
+        </label>
+
+        <label class="novel-slider-row">
+          <span>Tamaño <strong id="novel-opt-font-size-val">19px</strong></span>
+          <input type="range" id="novel-opt-font-size" min="14" max="32" step="1" value="19" />
+        </label>
+
+        <label class="novel-slider-row">
+          <span>Espaciado entre párrafos <strong id="novel-opt-para-gap-val">1.05em</strong></span>
+          <input type="range" id="novel-opt-para-gap" min="0.4" max="2.2" step="0.05" value="1.05" />
+        </label>
+
+        <label class="novel-slider-row">
+          <span>Interlineado <strong id="novel-opt-line-height-val">1.78</strong></span>
+          <input type="range" id="novel-opt-line-height" min="1.35" max="2.3" step="0.05" value="1.78" />
+        </label>
+
+        <label class="novel-slider-row">
+          <span>Ancho de columna <strong id="novel-opt-max-width-val">66ch</strong></span>
+          <input type="range" id="novel-opt-max-width" min="46" max="88" step="2" value="66" />
+        </label>
+
+        <div class="novel-pop-row">
+          <span>Alineación</span>
+          <div class="novel-inline-pills" id="novel-align-group">
+            <button type="button" class="pill active" data-align="left">Izquierda</button>
+            <button type="button" class="pill" data-align="justify">Justificado</button>
+          </div>
+        </div>
+
+        <label class="novel-toggle-row">
+          <input type="checkbox" id="novel-opt-indent" />
+          <span>Sangría en primera línea</span>
+        </label>
+      </div>
+
+      <div class="novel-pop-section novel-pop-access">
+        <div class="novel-pop-label">Accesibilidad y Dislexia</div>
+        <label class="novel-toggle-row is-featured">
+          <input type="checkbox" id="novel-opt-dyslexia" />
+          <span><strong>Modo Dislexia</strong> (OpenDyslexic + espaciado amplio)</span>
+        </label>
+        <label class="novel-slider-row">
+          <span>Espaciado de letras <strong id="novel-opt-letter-spacing-val">0.00em</strong></span>
+          <input type="range" id="novel-opt-letter-spacing" min="0" max="0.14" step="0.01" value="0" />
+        </label>
+        <label class="novel-slider-row">
+          <span>Espaciado de palabras <strong id="novel-opt-word-spacing-val">0.00em</strong></span>
+          <input type="range" id="novel-opt-word-spacing" min="0" max="0.30" step="0.02" value="0" />
+        </label>
+        <label class="novel-toggle-row">
+          <input type="checkbox" id="novel-opt-ruler" />
+          <span>Regla / guía de lectura (cursor y ↑↓)</span>
+        </label>
+        <label class="novel-toggle-row">
+          <input type="checkbox" id="novel-opt-bionic" />
+          <span>Lectura biónica (resaltar inicio de palabras)</span>
+        </label>
+        <label class="novel-toggle-row">
+          <input type="checkbox" id="novel-opt-immersive" checked />
+          <span>Ocultar barra superior al bajar</span>
+        </label>
+      </div>
+
+      <div class="novel-pop-footer">
+        <button type="button" class="btn-ghost btn-sm" id="btn-novel-reset-aa">Restablecer</button>
+      </div>
+    </section>
+
+    <!-- Barra de búsqueda en capítulo (Ctrl+F) -->
+    <div class="novel-search-bar hidden" id="novel-search-bar">
+      <input type="text" id="novel-search-input" class="input-field" placeholder="Buscar en este capítulo..." />
+      <span class="page-counter" id="novel-search-count">0 / 0</span>
+      <button type="button" class="btn-ghost btn-sm" id="novel-search-prev" title="Anterior (Shift+Enter)">↑</button>
+      <button type="button" class="btn-ghost btn-sm" id="novel-search-next" title="Siguiente (Enter)">↓</button>
+      <button type="button" class="btn-ghost btn-sm" id="novel-search-close" title="Cerrar">✕</button>
+    </div>
+
+    <!-- Panel deslizable de marcadores y notas -->
+    <aside class="novel-bookmarks-drawer hidden" id="novel-bookmarks-drawer" aria-label="Marcadores y notas">
+      <div class="bm-drawer-header">
+        <h3>🔖 Marcadores y notas</h3>
+        <button type="button" class="btn-ghost btn-sm" id="btn-bookmarks-close">✕</button>
+      </div>
+      <div class="bm-drawer-body" id="novel-bookmarks-body"></div>
+    </aside>
+
+    <!-- Barra flotante de TTS Expresivo -->
+    <section class="novel-tts-bar hidden" id="novel-tts-bar" aria-label="Narrador expresivo">
+      <div class="tts-main-row">
+        <div class="tts-transport">
+          <button type="button" class="btn-ghost btn-sm" id="tts-btn-prev" title="Párrafo anterior">⏮</button>
+          <button type="button" class="btn-primary btn-sm" id="tts-btn-play">▶ Narrar</button>
+          <button type="button" class="btn-ghost btn-sm" id="tts-btn-stop" title="Detener">⏹</button>
+          <button type="button" class="btn-ghost btn-sm" id="tts-btn-next" title="Siguiente párrafo">⏭</button>
+        </div>
+
+        <span class="tts-mood-badge" id="tts-mood-badge" data-mood="neutral">📖 Narración</span>
+        <span class="page-counter" id="tts-para-counter">Párrafo 1</span>
+
+        <label class="tts-rate-wrap">
+          <span>Vel. <strong id="tts-rate-val">1.00x</strong></span>
+          <input type="range" id="tts-rate-range" min="0.7" max="1.8" step="0.05" value="1.0" />
+        </label>
+
+        <select id="tts-lang-select" class="select-input select-sm" title="Idioma del narrador">
+          <option value="auto">Idioma: Auto</option>
+          <option value="es">Idioma: Español</option>
+          <option value="en">Idioma: English</option>
+        </select>
+
+        <select id="tts-expressiveness-select" class="select-input select-sm" title="Nivel de expresividad narrativa">
+          <option value="flat">Expresividad: Plana</option>
+          <option value="subtle">Expresividad: Sutil</option>
+          <option value="dramatic" selected>Expresividad: Dramática</option>
+          <option value="theatrical">Expresividad: Teatral</option>
+        </select>
+
+        <button type="button" class="btn-ghost btn-sm" id="tts-btn-settings" title="Voces y Director LLM opcional">⚙</button>
+        <button type="button" class="btn-ghost btn-sm" id="tts-btn-close" title="Cerrar narrador">✕</button>
+      </div>
+
+      <div class="tts-advanced-panel hidden" id="tts-advanced-panel">
+        <div class="tts-adv-grid">
+          <label>
+            <span id="tts-voice-label">Voz narrador</span>
+            <select id="tts-voice-select" class="select-input select-sm"></select>
+          </label>
+          <label>
+            <span id="tts-dialogue-voice-label">Voz diálogos (opcional)</span>
+            <select id="tts-dialogue-voice-select" class="select-input select-sm"></select>
+          </label>
+        </div>
+        <div class="muted hidden" id="tts-voice-warning" style="font-size:12px"></div>
+        <div class="tts-llm-box">
+          <div class="tts-llm-head">
+            <label class="novel-toggle-row">
+              <input type="checkbox" id="tts-llm-enabled" />
+              <span><strong>Director LLM opcional</strong> (Ollama / API compatible OpenAI para análisis emocional profundo)</span>
+            </label>
+            <span class="muted" id="tts-llm-status" style="font-size:12px">Motor local activo</span>
+          </div>
+          <div class="tts-llm-fields">
+            <input type="text" id="tts-llm-endpoint" class="input-field" placeholder="http://127.0.0.1:11434/v1/chat/completions" />
+            <input type="text" id="tts-llm-model" class="input-field" placeholder="llama3.2" />
+            <input type="password" id="tts-llm-apikey" class="input-field" placeholder="API Key (opcional para Ollama local)" />
+          </div>
+        </div>
+      </div>
+    </section>
+
     <div class="reader-stage" id="reader-stage"></div>
   </div>
 
   <div class="toast hidden" id="toast"></div>
 
   <script src="motion-player.js"></script>
+  <script src="novel-tts.js"></script>
+  <script src="novel-reader.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

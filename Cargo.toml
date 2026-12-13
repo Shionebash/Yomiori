@@ -1,6 +1,6 @@
 [package]
 name = "yomiori"
-version = "0.1.3"
+version = "0.1.4"
 description = "Yomiori (Shiori Yomu) — Personal ad-free desktop reader for manga, manhwa, and novels with page detector and custom connector scripts."
 edition = "2021"
 

@@ -1,6 +1,6 @@
 use crate::models::{
     AppSettings, AppStateData, CachedSourceLink, CustomSourceScript, DownloadedChapter,
-    HistoryEntry, LibraryItem, SeriesSourceRef, SeriesSummary,
+    HistoryEntry, LibraryItem, NovelBookmark, NovelProgress, SeriesSourceRef, SeriesSummary,
 };
 use chrono::Utc;
 use std::fs::{self, File};
@@ -284,6 +284,71 @@ impl AppStore {
         self.persist_locked(&guard).await
     }
 
+    pub async fn save_novel_progress(
+        &self,
+        key: String,
+        mut entry: NovelProgress,
+    ) -> Result<NovelProgress, String> {
+        let mut guard = self.state.write().await;
+        entry.progress = entry.progress.clamp(0.0, 1.0);
+        entry.updated_at = Utc::now().to_rfc3339();
+        if let Some(hist) = guard
+            .history
+            .iter_mut()
+            .find(|h| h.chapter_id == entry.chapter_id)
+        {
+            hist.progress = entry.progress;
+        }
+        guard.novel_progress.insert(key.clone(), entry.clone());
+        if guard.novel_progress.len() > 400 {
+            if let Some(oldest_key) = guard
+                .novel_progress
+                .iter()
+                .filter(|(k, _)| *k != &key)
+                .min_by(|a, b| a.1.updated_at.cmp(&b.1.updated_at))
+                .map(|(k, _)| k.clone())
+            {
+                guard.novel_progress.remove(&oldest_key);
+            }
+        }
+        self.persist_locked(&guard).await?;
+        Ok(entry)
+    }
+
+    pub async fn upsert_novel_bookmark(
+        &self,
+        mut bookmark: NovelBookmark,
+    ) -> Result<Vec<NovelBookmark>, String> {
+        if bookmark.id.trim().is_empty() {
+            return Err("El marcador debe tener un identificador válido.".into());
+        }
+        if bookmark.created_at.trim().is_empty() {
+            bookmark.created_at = Utc::now().to_rfc3339();
+        }
+        let mut guard = self.state.write().await;
+        if let Some(existing) = guard
+            .novel_bookmarks
+            .iter_mut()
+            .find(|b| b.id == bookmark.id)
+        {
+            *existing = bookmark;
+        } else {
+            guard.novel_bookmarks.insert(0, bookmark);
+        }
+        if guard.novel_bookmarks.len() > 500 {
+            guard.novel_bookmarks.truncate(500);
+        }
+        self.persist_locked(&guard).await?;
+        Ok(guard.novel_bookmarks.clone())
+    }
+
+    pub async fn delete_novel_bookmark(&self, id: &str) -> Result<Vec<NovelBookmark>, String> {
+        let mut guard = self.state.write().await;
+        guard.novel_bookmarks.retain(|b| b.id != id);
+        self.persist_locked(&guard).await?;
+        Ok(guard.novel_bookmarks.clone())
+    }
+
     pub async fn save_custom_source(&self, script: CustomSourceScript) -> Result<Vec<CustomSourceScript>, String> {
         if script.id.trim().is_empty() || script.name.trim().is_empty() {
             return Err("El script debe tener un id y un nombre válidos.".into());
@@ -484,6 +549,60 @@ mod tests {
         assert!(!state.settings.show_nsfw);
         assert!(state.settings.blur_nsfw_covers);
         assert!(!state.settings.show_external_chapters);
+        assert_eq!(state.settings.novel_font_family, "serif");
+        assert!((state.settings.novel_paragraph_spacing - 1.05).abs() < 0.001);
+        assert_eq!(state.settings.novel_tts_expressiveness, "dramatic");
+        assert!(!state.settings.novel_dyslexia_mode);
+        let _ = fs::remove_file(tmp);
+    }
+
+    #[tokio::test]
+    async fn test_novel_progress_and_bookmarks_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "yomiori_novel_{}.json",
+            Utc::now().timestamp_nanos_opt().unwrap_or(5)
+        ));
+        let store = AppStore::load_from_path(tmp.clone());
+
+        let saved = store
+            .save_novel_progress(
+                "gutendex:gt-1::ch-1".into(),
+                NovelProgress {
+                    series_key: "gutendex:gt-1".into(),
+                    chapter_id: "ch-1".into(),
+                    progress: 0.42,
+                    paragraph_index: 18,
+                    updated_at: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!((saved.progress - 0.42).abs() < 0.001);
+
+        let bms = store
+            .upsert_novel_bookmark(NovelBookmark {
+                id: "bm-1".into(),
+                series_key: "gutendex:gt-1".into(),
+                series_title: "Don Quijote".into(),
+                chapter_id: "ch-1".into(),
+                chapter_title: "Capítulo 1".into(),
+                paragraph_index: 18,
+                excerpt: "En un lugar de la Mancha...".into(),
+                note: "Inicio icónico".into(),
+                created_at: String::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(bms.len(), 1);
+
+        let reloaded = AppStore::load_from_path(tmp.clone());
+        let state = reloaded.get_state().await;
+        assert_eq!(state.novel_progress.get("gutendex:gt-1::ch-1").unwrap().paragraph_index, 18);
+        assert_eq!(state.novel_bookmarks.len(), 1);
+        assert_eq!(state.novel_bookmarks[0].note, "Inicio icónico");
+
+        let after_del = reloaded.delete_novel_bookmark("bm-1").await.unwrap();
+        assert!(after_del.is_empty());
         let _ = fs::remove_file(tmp);
     }
 

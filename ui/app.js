@@ -488,6 +488,7 @@ async function refreshState() {
   }
   appState.reader.fontSize = appState.data.settings.novel_font_size || 19;
   appState.reader.novelTheme = appState.data.settings.novel_theme || "dark";
+  window.NovelReader?.syncFromAppSettings(appState.data.settings);
 
   // Sync persisted languages to Explore pills
   const savedLangs = appState.data.settings.languages || ["es", "es-la", "en"];
@@ -1294,6 +1295,7 @@ async function openChapterAt(index) {
   ).toUpperCase()})${offlineTag}`;
   syncReaderDownloadBtn();
   destroyMotionPlayer();
+  window.NovelReader?.unmount();
   document.getElementById("reader-stage").innerHTML = renderMascotState("loading", "Cargando capítulo limpio…");
 
   try {
@@ -1311,12 +1313,17 @@ async function openChapterAt(index) {
     }
     renderReaderContent();
 
+    const savedNovelProgress =
+      content.type === "text"
+        ? appState.data?.novel_progress?.[`${series.source_id}:${series.id}::${ch.id}`]?.progress ?? 0.05
+        : 1.0;
+
     await invoke("record_history", {
       series,
       chapterId: ch.id,
       chapterTitle: ch.title,
       chapterUrl: ch.url,
-      progress: 1.0,
+      progress: savedNovelProgress,
     });
     await refreshState();
   } catch (err) {
@@ -1347,26 +1354,22 @@ async function renderReaderContent() {
   if (content.type === "text") {
     mangaControls.classList.add("hidden");
     novelControls.classList.remove("hidden");
-    document.getElementById("novel-font-label").textContent = `${appState.reader.fontSize}px`;
-    document.getElementById("novel-theme-select").value = appState.reader.novelTheme;
-    stage.classList.add(`is-novel-${appState.reader.novelTheme}`);
-
-    const paras = (content.paragraphs || [])
-      .map((p) => `<p>${escapeHtml(p)}</p>`)
-      .join("");
-
-    stage.innerHTML = `
-      <div class="novel-surface theme-${escapeHtml(appState.reader.novelTheme)}">
-        <article class="novel-article" style="font-size:${appState.reader.fontSize}px">
-          <h1>${escapeHtml(content.title)}</h1>
-          ${paras || "<p>No se encontró texto legible en este capítulo.</p>"}
-        </article>
-      </div>
-    `;
+    const ch = appState.reader.chapters?.[appState.reader.chapterIndex] || {
+      id: content.title || "chapter",
+      title: content.title || "Capítulo",
+      language: "es",
+    };
+    const series = appState.reader.series || appState.currentDetail?.summary || {
+      source_id: "local",
+      id: "novel",
+      title: content.title || "Novela",
+    };
+    window.NovelReader?.mount({ stage, content, series, chapter: ch });
     return;
   }
 
   // Manga / Manhwa Images
+  window.NovelReader?.unmount();
   novelControls.classList.add("hidden");
   mangaControls.classList.remove("hidden");
 
@@ -2074,6 +2077,7 @@ function bindEvents() {
   // Reader events
   document.getElementById("btn-reader-close").addEventListener("click", () => {
     destroyMotionPlayer();
+    window.NovelReader?.unmount();
     document.getElementById("reader-overlay").classList.add("hidden");
   });
   document.getElementById("btn-mode-webtoon").addEventListener("click", () => {
@@ -2096,20 +2100,56 @@ function bindEvents() {
     const strip = document.querySelector(".webtoon-strip");
     if (strip) strip.style.width = `${appState.reader.widthPct}%`;
   });
-  document.getElementById("btn-font-dec").addEventListener("click", async () => {
-    appState.reader.fontSize = Math.max(14, appState.reader.fontSize - 1);
-    renderReaderContent();
-    await persistSettingsPatch({ novel_font_size: appState.reader.fontSize });
-  });
-  document.getElementById("btn-font-inc").addEventListener("click", async () => {
-    appState.reader.fontSize = Math.min(30, appState.reader.fontSize + 1);
-    renderReaderContent();
-    await persistSettingsPatch({ novel_font_size: appState.reader.fontSize });
-  });
-  document.getElementById("novel-theme-select").addEventListener("change", async (e) => {
-    appState.reader.novelTheme = e.target.value;
-    renderReaderContent();
-    await persistSettingsPatch({ novel_theme: appState.reader.novelTheme });
+
+  window.NovelReader?.init({
+    invoke,
+    showToast,
+    persistSettingsPatch,
+    hasPrevChapter: () => appState.reader.chapterIndex + 1 < appState.reader.chapters.length,
+    hasNextChapter: () => appState.reader.chapterIndex - 1 >= 0,
+    prevChapter: () => {
+      if (appState.reader.chapterIndex + 1 < appState.reader.chapters.length) {
+        openChapterAt(appState.reader.chapterIndex + 1);
+      } else {
+        showToast("No hay capítulo anterior.");
+      }
+    },
+    nextChapter: () => {
+      if (appState.reader.chapterIndex - 1 >= 0) {
+        openChapterAt(appState.reader.chapterIndex - 1);
+      } else {
+        showToast("Ya estás en el capítulo más reciente.");
+      }
+    },
+    getNovelProgress: (key) => appState.data?.novel_progress?.[key] || null,
+    saveNovelProgress: async ({ key, seriesKey, chapterId, progress, paragraphIndex }) => {
+      try {
+        const saved = await invoke("save_novel_progress", {
+          key,
+          seriesKey,
+          chapterId,
+          progress,
+          paragraphIndex,
+        });
+        if (appState.data) {
+          if (!appState.data.novel_progress) appState.data.novel_progress = {};
+          appState.data.novel_progress[key] = saved;
+        }
+      } catch (_) {
+        // Non-blocking progress save
+      }
+    },
+    getNovelBookmarks: () => appState.data?.novel_bookmarks || [],
+    upsertNovelBookmark: async (bookmark) => {
+      const updated = await invoke("upsert_novel_bookmark", { bookmark });
+      if (appState.data) appState.data.novel_bookmarks = updated;
+      return updated;
+    },
+    deleteNovelBookmark: async (id) => {
+      const updated = await invoke("delete_novel_bookmark", { id });
+      if (appState.data) appState.data.novel_bookmarks = updated;
+      return updated;
+    },
   });
   document.getElementById("btn-prev-chapter").addEventListener("click", () => {
     // Chapters are typically descending from API; next index is older/previous chapter
@@ -2130,8 +2170,12 @@ function bindEvents() {
   window.addEventListener("keydown", (e) => {
     const readerOpen = !document.getElementById("reader-overlay").classList.contains("hidden");
     if (!readerOpen) return;
+    if (window.NovelReader?.handleKeydown(e)) {
+      return;
+    }
     if (e.key === "Escape") {
       destroyMotionPlayer();
+      window.NovelReader?.unmount();
       document.getElementById("reader-overlay").classList.add("hidden");
       return;
     }
