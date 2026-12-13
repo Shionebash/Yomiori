@@ -47,6 +47,27 @@ fn is_likely_content_image(src: &str) -> bool {
     true
 }
 
+fn detect_adult_site_hint(host: &str, title: &str) -> bool {
+    let combined = format!("{} {}", host.to_lowercase(), title.to_lowercase());
+    [
+        "+18",
+        "18+",
+        "nsfw",
+        "hentai",
+        "erotica",
+        "erotico",
+        "erótico",
+        "porno",
+        "xxx",
+        "r18",
+        "r-18",
+        "adulto",
+        "adult",
+    ]
+    .iter()
+    .any(|kw| combined.contains(kw))
+}
+
 fn detect_antibot(status: u16, body: &str) -> Option<String> {
     let lower = body.to_lowercase();
     if lower.contains("cf-browser-verification")
@@ -206,7 +227,43 @@ pub fn analyze_document(
                 0
             };
 
+            let sample_obj = val
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|v| v.as_object())
+                .or_else(|| {
+                    val.as_object()
+                        .and_then(|o| o.get("data"))
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| arr.first())
+                        .and_then(|v| v.as_object())
+                })
+                .or_else(|| val.as_object());
+            let detected_adult_path = sample_obj.and_then(|obj| {
+                find_first_key(
+                    obj,
+                    &[
+                        "_erotico",
+                        "erotico",
+                        "erotica",
+                        "is_adult",
+                        "isAdult",
+                        "adult",
+                        "adulto",
+                        "nsfw",
+                        "content_rating",
+                        "contentRating",
+                        "age_rating",
+                        "rating",
+                    ],
+                )
+            });
+
             let mut script = build_fallback_script(&host, &base_url, ContentKind::Manhwa);
+            script.default_adult = detect_adult_site_hint(&host, "");
+            if let Some(ref ap) = detected_adult_path {
+                preview.push(format!("Campo +18 detectado: {ap}"));
+            }
             script.json_api = Some(JsonApiConfig {
                 search_url: Some(final_url.to_string()),
                 search_items_path: Some(if val.is_array() { "".into() } else { "data".into() }),
@@ -215,13 +272,13 @@ pub fn analyze_document(
                 item_cover_path: Some("cover".into()),
                 item_desc_path: Some("description".into()),
                 item_kind_path: None,
-                item_adult_path: None,
+                item_adult_path: detected_adult_path.clone(),
                 series_url_template: Some(format!("{base_url}/api/series/{{id}}")),
                 series_title_path: Some("title".into()),
                 series_desc_path: Some("description".into()),
                 series_cover_path: Some("cover".into()),
                 series_kind_path: None,
-                series_adult_path: None,
+                series_adult_path: detected_adult_path,
                 chapters_path: Some("chapters".into()),
                 chapter_id_path: Some("id".into()),
                 chapter_title_path: Some("title".into()),
@@ -289,6 +346,7 @@ pub fn analyze_document(
             }
             let count = entries.len();
             let mut script = build_fallback_script(&feed_title, &base_url, ContentKind::Novel);
+            script.default_adult = detect_adult_site_hint(&host, &feed_title);
             script.feed_url = Some(final_url.to_string());
             script.chapter.mode = "novel".into();
             script.chapter.text_selector = Some("article, main, .entry-content, .chapter-content".into());
@@ -564,6 +622,7 @@ pub fn analyze_document(
         };
 
     let mut script = build_fallback_script(&site_name, &base_url, content_kind);
+    script.default_adult = detect_adult_site_hint(&host, &page_title);
     script.series = best_ch_sel.clone().map(|ch_sel| SeriesRule {
         title_selector: Some("h1".into()),
         description_selector: Some("meta[name='description'], .summary__content, .description".into()),
@@ -880,6 +939,7 @@ async fn try_auto_discover_spa_api(
     let mut item_title_path = Some("title".into());
     let mut item_cover_path = None;
     let mut item_kind_path = None;
+    let mut item_adult_path = None;
     let mut detected_kinds_list: Vec<String> = Vec::new();
     let mut sample_series_slug: Option<String> = None;
 
@@ -919,6 +979,23 @@ async fn try_auto_discover_spa_api(
                             item_kind_path = find_first_key(
                                 sample,
                                 &["_tipo", "tipo", "type", "kind", "format", "category"],
+                            );
+                            item_adult_path = find_first_key(
+                                sample,
+                                &[
+                                    "_erotico",
+                                    "erotico",
+                                    "erotica",
+                                    "is_adult",
+                                    "isAdult",
+                                    "adult",
+                                    "adulto",
+                                    "nsfw",
+                                    "content_rating",
+                                    "contentRating",
+                                    "age_rating",
+                                    "rating",
+                                ],
                             );
                             if let Some(ref kind_key) = item_kind_path {
                                 for entry in arr.iter().take(40) {
@@ -994,6 +1071,24 @@ async fn try_auto_discover_spa_api(
         series_obj,
         &["_sinopsis", "sinopsis", "synopsis", "description", "descripcion", "summary"],
     );
+    let series_adult_path = find_first_key(
+        series_obj,
+        &[
+            "_erotico",
+            "erotico",
+            "erotica",
+            "is_adult",
+            "isAdult",
+            "adult",
+            "adulto",
+            "nsfw",
+            "content_rating",
+            "contentRating",
+            "age_rating",
+            "rating",
+        ],
+    )
+    .or_else(|| item_adult_path.clone());
 
     let (chapters_path, chapters_arr) = find_chapters_array(&series_json)?;
     let ch_count = chapters_arr.len();
@@ -1074,6 +1169,9 @@ async fn try_auto_discover_spa_api(
             detected_kinds_list.join(", ")
         ));
     }
+    if let Some(ref ap) = item_adult_path.as_ref().or(series_adult_path.as_ref()) {
+        preview_items.push(format!("Campo +18 detectado: {ap}"));
+    }
 
     let site_kind = if detected_kinds_list.len() > 1 {
         ContentKind::Mixed
@@ -1086,6 +1184,7 @@ async fn try_auto_discover_spa_api(
     };
 
     let mut script = build_fallback_script(&host, &base_url, site_kind);
+    script.default_adult = detect_adult_site_hint(&host, &page_title);
     script.languages = vec!["es".into()];
     script.json_api = Some(JsonApiConfig {
         search_url,
@@ -1095,13 +1194,13 @@ async fn try_auto_discover_spa_api(
         item_cover_path,
         item_desc_path: None,
         item_kind_path: item_kind_path.clone(),
-        item_adult_path: None,
+        item_adult_path,
         series_url_template: Some(format!("{api_base}{series_route}{{id}}")),
         series_title_path,
         series_desc_path,
         series_cover_path,
         series_kind_path: item_kind_path,
-        series_adult_path: None,
+        series_adult_path,
         chapters_path: Some(chapters_path),
         chapter_id_path: Some(chapter_id_path),
         chapter_title_path,

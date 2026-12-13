@@ -1,6 +1,6 @@
 use crate::models::{
-    AppSettings, AppStateData, CachedSourceLink, CustomSourceScript, HistoryEntry, LibraryItem,
-    SeriesSourceRef, SeriesSummary,
+    AppSettings, AppStateData, CachedSourceLink, CustomSourceScript, DownloadedChapter,
+    HistoryEntry, LibraryItem, SeriesSourceRef, SeriesSummary,
 };
 use chrono::Utc;
 use std::fs::{self, File};
@@ -119,8 +119,83 @@ impl AppStore {
         Ok(())
     }
 
+    pub fn downloads_root(&self) -> PathBuf {
+        self.path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("downloads")
+    }
+
     pub async fn get_state(&self) -> AppStateData {
         self.state.read().await.clone()
+    }
+
+    pub async fn upsert_download(
+        &self,
+        item: DownloadedChapter,
+    ) -> Result<DownloadedChapter, String> {
+        let mut guard = self.state.write().await;
+        if let Some(existing) = guard
+            .downloads
+            .iter_mut()
+            .find(|d| d.source_id == item.source_id && d.chapter_id == item.chapter_id)
+        {
+            *existing = item.clone();
+        } else {
+            guard.downloads.insert(0, item.clone());
+        }
+        self.persist_locked(&guard).await?;
+        Ok(item)
+    }
+
+    pub async fn find_download(
+        &self,
+        source_id: &str,
+        chapter_id: &str,
+    ) -> Option<DownloadedChapter> {
+        let guard = self.state.read().await;
+        guard
+            .downloads
+            .iter()
+            .find(|d| d.source_id == source_id && d.chapter_id == chapter_id)
+            .cloned()
+    }
+
+    pub async fn remove_download(
+        &self,
+        source_id: &str,
+        chapter_id: &str,
+    ) -> Result<Option<DownloadedChapter>, String> {
+        let mut guard = self.state.write().await;
+        let pos = guard
+            .downloads
+            .iter()
+            .position(|d| d.source_id == source_id && d.chapter_id == chapter_id);
+        let removed = pos.map(|i| guard.downloads.remove(i));
+        if removed.is_some() {
+            self.persist_locked(&guard).await?;
+        }
+        Ok(removed)
+    }
+
+    pub async fn remove_series_downloads(
+        &self,
+        series_key: &str,
+    ) -> Result<Vec<DownloadedChapter>, String> {
+        let mut guard = self.state.write().await;
+        let mut removed = Vec::new();
+        guard.downloads.retain(|d| {
+            if d.series_key == series_key {
+                removed.push(d.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !removed.is_empty() {
+            self.persist_locked(&guard).await?;
+        }
+        Ok(removed)
     }
 
     pub async fn update_settings(&self, settings: AppSettings) -> Result<AppSettings, String> {

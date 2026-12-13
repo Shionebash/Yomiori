@@ -3,8 +3,57 @@ use crate::models::{
 };
 use reqwest::Client;
 use serde_json::Value;
+use std::collections::HashSet;
+use std::error::Error as _;
+use std::time::Duration;
 
-const GUTENDEX_API: &str = "https://gutendex.com/books";
+const GUTENDEX_API: &str = "https://gutendex.com/books/";
+
+fn format_reqwest_error(context: &str, err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        return format!("{context}: tiempo de espera agotado (Gutendex no respondió a tiempo)");
+    }
+    if let Some(src) = err.source() {
+        return format!("{context}: {src}");
+    }
+    if err.is_connect() {
+        return format!("{context}: no se pudo establecer conexión con el servidor");
+    }
+    format!("{context}: {err}")
+}
+
+fn parse_results_array(json: &Value) -> Vec<SeriesSummary> {
+    json.get("results")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(parse_book).collect())
+        .unwrap_or_default()
+}
+
+async fn fetch_books_page(
+    client: &Client,
+    params: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<Vec<SeriesSummary>, String> {
+    let mut req = client.get(GUTENDEX_API).timeout(timeout);
+    if !params.is_empty() {
+        req = req.query(params);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format_reqwest_error("Error conectando con Gutendex", &e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Gutendex respondió HTTP {}", resp.status()));
+    }
+
+    let json: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Error leyendo JSON de Gutendex: {e}"))?;
+
+    Ok(parse_results_array(&json))
+}
 
 fn pick_text_url(formats: &Value) -> Option<String> {
     let obj = formats.as_object()?;
@@ -104,6 +153,31 @@ fn parse_book(item: &Value) -> Option<SeriesSummary> {
     })
 }
 
+fn interleave_unique(a: Vec<SeriesSummary>, b: Vec<SeriesSummary>) -> Vec<SeriesSummary> {
+    let mut combined = Vec::with_capacity(a.len() + b.len());
+    let mut seen_ids = HashSet::new();
+    let mut iter_a = a.into_iter();
+    let mut iter_b = b.into_iter();
+    loop {
+        let next_a = iter_a.next();
+        let next_b = iter_b.next();
+        if next_a.is_none() && next_b.is_none() {
+            break;
+        }
+        if let Some(item) = next_a {
+            if seen_ids.insert(item.id.clone()) {
+                combined.push(item);
+            }
+        }
+        if let Some(item) = next_b {
+            if seen_ids.insert(item.id.clone()) {
+                combined.push(item);
+            }
+        }
+    }
+    combined
+}
+
 pub async fn search(
     client: &Client,
     query: &str,
@@ -122,54 +196,60 @@ pub async fn search(
     }
 
     let trimmed_q = query.trim();
-    let mut params = vec![("languages", lang_codes.join(","))];
-    if !trimmed_q.is_empty() {
-        params.push(("search", trimmed_q.to_string()));
-    }
+    let all_books = if trimmed_q.is_empty() {
+        // Querying individual single-language endpoints (`/books/?languages=es`, `en`) hits
+        // Cloudflare edge cache (~250ms), whereas combined `languages=es,en` bypasses cache
+        // and frequently returns HTTP 503 or times out.
+        let mut last_err: Option<String> = None;
 
-    let req_timeout = if trimmed_q.is_empty() {
-        std::time::Duration::from_secs(8)
-    } else {
-        std::time::Duration::from_secs(15)
-    };
-
-    let primary_resp = client
-        .get(GUTENDEX_API)
-        .query(&params)
-        .timeout(req_timeout)
-        .send()
-        .await;
-
-    let resp = match primary_resp {
-        Ok(r) if r.status().is_success() => r,
-        _ if trimmed_q.is_empty() => {
-            // Gutendex's filtered `/books?languages=...` endpoint frequently times out under load,
-            // whereas the unfiltered `/books` endpoint is edge-cached and fast.
-            let fallback = client
-                .get(GUTENDEX_API)
-                .timeout(std::time::Duration::from_secs(10))
-                .send()
-                .await
-                .map_err(|e| format!("Error conectando con Gutendex: {e}"))?;
-            if !fallback.status().is_success() {
-                return Err(format!("Gutendex respondió HTTP {}", fallback.status()));
+        let combined = if lang_codes.len() == 2 {
+            let params_a = [("languages", lang_codes[0])];
+            let params_b = [("languages", lang_codes[1])];
+            let (res_a, res_b) = tokio::join!(
+                fetch_books_page(client, &params_a, Duration::from_secs(10)),
+                fetch_books_page(client, &params_b, Duration::from_secs(10)),
+            );
+            let items_a = match res_a {
+                Ok(items) => items,
+                Err(e) => {
+                    last_err = Some(e);
+                    Vec::new()
+                }
+            };
+            let items_b = match res_b {
+                Ok(items) => items,
+                Err(e) => {
+                    last_err = Some(e);
+                    Vec::new()
+                }
+            };
+            interleave_unique(items_a, items_b)
+        } else {
+            match fetch_books_page(client, &[("languages", lang_codes[0])], Duration::from_secs(10)).await {
+                Ok(items) => items,
+                Err(e) => {
+                    last_err = Some(e);
+                    Vec::new()
+                }
             }
-            fallback
+        };
+
+        if combined.is_empty() {
+            // Fallback to the unfiltered `/books/` endpoint (also edge-cached).
+            match fetch_books_page(client, &[], Duration::from_secs(10)).await {
+                Ok(items) => items,
+                Err(fallback_err) => {
+                    return Err(last_err.unwrap_or(fallback_err));
+                }
+            }
+        } else {
+            combined
         }
-        Ok(r) => return Err(format!("Gutendex respondió HTTP {}", r.status())),
-        Err(e) => return Err(format!("Error conectando con Gutendex: {e}")),
+    } else {
+        // Combining `languages` + `search` bypasses cache and often hangs on Gutendex;
+        // query `?search=` directly and filter by language locally below.
+        fetch_books_page(client, &[("search", trimmed_q)], Duration::from_secs(15)).await?
     };
-
-    let json: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Error leyendo JSON de Gutendex: {e}"))?;
-
-    let all_books: Vec<SeriesSummary> = json
-        .get("results")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(parse_book).collect())
-        .unwrap_or_default();
 
     let filtered: Vec<SeriesSummary> = all_books
         .iter()
@@ -192,22 +272,33 @@ pub async fn search(
 }
 
 pub async fn get_series_detail(client: &Client, book_id: &str) -> Result<SeriesDetail, String> {
-    let resp = client
-        .get(format!("{GUTENDEX_API}/{book_id}"))
-        .send()
-        .await
-        .map_err(|e| format!("Error cargando novela de Gutendex: {e}"))?;
+    // Prefer `/books/?ids={id}` which is much more reliable than `/books/{id}/` under load.
+    let mut summary = match fetch_books_page(client, &[("ids", book_id)], Duration::from_secs(10)).await {
+        Ok(mut items) if !items.is_empty() => Some(items.remove(0)),
+        _ => None,
+    };
 
-    if !resp.status().is_success() {
-        return Err(format!("Gutendex respondió HTTP {}", resp.status()));
+    if summary.is_none() {
+        let resp = client
+            .get(format!("{GUTENDEX_API}{book_id}/"))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| format_reqwest_error("Error cargando novela de Gutendex", &e))?;
+
+        if !resp.status().is_success() {
+            return Err(format!("Gutendex respondió HTTP {}", resp.status()));
+        }
+
+        let json: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("JSON inválido de Gutendex: {e}"))?;
+
+        summary = parse_book(&json);
     }
 
-    let json: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("JSON inválido de Gutendex: {e}"))?;
-
-    let summary = parse_book(&json)
+    let summary = summary
         .ok_or_else(|| "La novela no tiene un formato de texto directo disponible.".to_string())?;
 
     let lang = summary
@@ -247,7 +338,7 @@ pub async fn get_chapter_content(
         .get(text_url)
         .send()
         .await
-        .map_err(|e| format!("Error descargando novela: {e}"))?;
+        .map_err(|e| format_reqwest_error("Error descargando novela", &e))?;
 
     if !resp.status().is_success() {
         return Err(format!("Servidor de texto respondió HTTP {}", resp.status()));
@@ -311,4 +402,50 @@ fn extract_html_paragraphs(html: &str) -> Vec<String> {
         .filter(|t| t.len() > 2)
         .take(2500)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_results_array_and_interleaves_unique_books() {
+        let es = parse_results_array(&json!({
+            "results": [
+                {
+                    "id": 2000,
+                    "title": "Don Quijote",
+                    "languages": ["es"],
+                    "formats": { "text/plain; charset=utf-8": "https://example.com/2000.txt" }
+                },
+                {
+                    "id": 99,
+                    "title": "Shared Book",
+                    "languages": ["es", "en"],
+                    "formats": { "text/plain": "https://example.com/99.txt" }
+                }
+            ]
+        }));
+        let en = parse_results_array(&json!({
+            "results": [
+                {
+                    "id": 1342,
+                    "title": "Pride and Prejudice",
+                    "languages": ["en"],
+                    "formats": { "text/plain; charset=utf-8": "https://example.com/1342.txt" }
+                },
+                {
+                    "id": 99,
+                    "title": "Shared Book",
+                    "languages": ["es", "en"],
+                    "formats": { "text/plain": "https://example.com/99.txt" }
+                }
+            ]
+        }));
+
+        let merged = interleave_unique(es, en);
+        let ids: Vec<&str> = merged.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, vec!["2000", "1342", "99"]);
+    }
 }

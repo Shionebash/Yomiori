@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="ui/assets/wordmark-banner.jpg" alt="Yomiori — Shiori Yomu" width="760" />
+</p>
+
 # Yomiori — *Shiori Yomu*
 
 **Yomiori** (*Shiori Yomu*: **栞** marcapáginas + **読む** leer) es un lector de escritorio limpio, rápido y sin anuncios para **Manga**, **Manhwa**, **Manhua** y **Novelas**, construido con **Rust + Tauri v2** y una interfaz ligera en HTML/CSS/JS nativo.

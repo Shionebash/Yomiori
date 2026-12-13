@@ -4,7 +4,7 @@ use crate::models::{
 };
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use reqwest::Client;
-use scraper::{Html, Selector};
+use scraper::{ElementRef, Html, Selector};
 use serde_json::Value;
 use std::collections::HashSet;
 use url::Url;
@@ -76,6 +76,39 @@ async fn fetch_json(
         .map_err(|e| format!("Respuesta JSON inválida desde {url}: {e}"))
 }
 
+const AUTO_ADULT_KEYS: &[&str] = &[
+    "_erotico",
+    "erotico",
+    "erotica",
+    "is_adult",
+    "isAdult",
+    "adult",
+    "adulto",
+    "es_adulto",
+    "nsfw",
+    "is_nsfw",
+    "isNsfw",
+    "hentai",
+    "plus18",
+    "over18",
+    "content_rating",
+    "contentRating",
+    "age_rating",
+    "ageRating",
+    "rating",
+];
+
+const AUTO_TAG_KEYS: &[&str] = &[
+    "genres",
+    "generos",
+    "tags",
+    "etiquetas",
+    "categories",
+    "categorias",
+    "_generos",
+    "_categoris",
+];
+
 fn detect_adult_from_text(raw: &str) -> bool {
     let lower = raw.to_lowercase();
     [
@@ -84,14 +117,54 @@ fn detect_adult_from_text(raw: &str) -> bool {
         "nsfw",
         "hentai",
         "erotica",
+        "erotico",
+        "erótico",
         "pornographic",
+        "porno",
         "adulto",
         "adult",
         "smut",
         "mature",
+        "explicit",
+        "explícito",
+        "r18",
+        "r-18",
+        "nc-17",
+        "xxx",
     ]
     .iter()
     .any(|kw| lower.contains(kw))
+}
+
+fn json_value_has_adult_tag(v: &Value) -> bool {
+    match v {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            !trimmed.is_empty()
+                && (detect_adult_from_text(trimmed)
+                    || ContentRating::from_str_loose(trimmed).is_adult())
+        }
+        Value::Array(arr) => arr.iter().any(json_value_has_adult_tag),
+        Value::Object(map) => {
+            for key in ["name", "nombre", "title", "label", "slug", "value"] {
+                if let Some(val) = map.get(key) {
+                    if json_value_has_adult_tag(val) {
+                        return true;
+                    }
+                }
+            }
+            // Handle single-entry id->label objects like {"30": "Hentai"}
+            if map.len() == 1 {
+                if let Some(val) = map.values().next() {
+                    if val.is_string() && json_value_has_adult_tag(val) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 fn json_is_adult(root: &Value, path: Option<&str>) -> Option<bool> {
@@ -105,16 +178,104 @@ fn json_is_adult(root: &Value, path: Option<&str>) -> Option<bool> {
         Value::Number(n) => Some(n.as_i64().unwrap_or(0) > 0),
         Value::String(s) => {
             let trimmed = s.trim().to_lowercase();
-            if trimmed == "true" || trimmed == "1" || trimmed == "yes" || trimmed == "si" {
+            if trimmed == "true"
+                || trimmed == "1"
+                || trimmed == "yes"
+                || trimmed == "si"
+                || trimmed == "sí"
+            {
                 Some(true)
             } else if trimmed == "false" || trimmed == "0" || trimmed == "no" {
                 Some(false)
             } else {
-                Some(detect_adult_from_text(&trimmed) || ContentRating::from_str_loose(&trimmed).is_adult())
+                Some(
+                    detect_adult_from_text(&trimmed)
+                        || ContentRating::from_str_loose(&trimmed).is_adult(),
+                )
             }
         }
+        Value::Array(_) | Value::Object(_) => Some(json_value_has_adult_tag(v)),
         _ => None,
     }
+}
+
+fn detect_adult_from_json(root: &Value, explicit_path: Option<&str>) -> Option<bool> {
+    if let Some(explicit) = json_is_adult(root, explicit_path) {
+        return Some(explicit);
+    }
+    for key in AUTO_ADULT_KEYS {
+        if let Some(found) = json_is_adult(root, Some(key)) {
+            return Some(found);
+        }
+    }
+    for key in AUTO_TAG_KEYS {
+        if let Some(val) = json_at_path(root, key) {
+            if json_value_has_adult_tag(val) {
+                return Some(true);
+            }
+        }
+    }
+    None
+}
+
+fn detect_adult_from_html_element(el: ElementRef<'_>) -> bool {
+    let check_attrs = |node: ElementRef<'_>| -> bool {
+        let v = node.value();
+        for attr in ["data-adult", "data-nsfw", "data-erotica", "data-is-adult"] {
+            if let Some(val) = v.attr(attr) {
+                let norm = val.trim().to_lowercase();
+                if matches!(norm.as_str(), "true" | "1" | "yes" | "si" | "sí") {
+                    return true;
+                }
+            }
+        }
+        if let Some(rating) = v
+            .attr("data-rating")
+            .or_else(|| v.attr("data-content-rating"))
+        {
+            if detect_adult_from_text(rating) || ContentRating::from_str_loose(rating).is_adult() {
+                return true;
+            }
+        }
+        if let Some(cls) = v.attr("class") {
+            let lower = cls.to_lowercase();
+            if lower.split_whitespace().any(|c| {
+                matches!(
+                    c,
+                    "nsfw"
+                        | "adult"
+                        | "adulto"
+                        | "erotica"
+                        | "hentai"
+                        | "r18"
+                        | "is-adult"
+                        | "badge-18"
+                        | "adult-badge"
+                )
+            }) {
+                return true;
+            }
+        }
+        false
+    };
+
+    if check_attrs(el) {
+        return true;
+    }
+
+    if let Ok(sel) = Selector::parse("span, div, p, small, em, strong, i, b") {
+        for child in el.select(&sel) {
+            if check_attrs(child) {
+                return true;
+            }
+            let text = child.text().collect::<Vec<_>>().join(" ");
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 24 && detect_adult_from_text(trimmed) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn parse_content_kind(raw: &str, fallback: &ContentKind) -> ContentKind {
@@ -155,7 +316,7 @@ fn parse_search_json(val: &Value, api: &JsonApiConfig, script: &CustomSourceScri
             .as_deref()
             .map(|raw| parse_content_kind(raw, &script.content_kind))
             .unwrap_or_else(|| script.content_kind.clone());
-        let is_adult = json_is_adult(item, api.item_adult_path.as_deref())
+        let is_adult = detect_adult_from_json(item, api.item_adult_path.as_deref())
             .unwrap_or_else(|| {
                 script.default_adult
                     || raw_kind.as_deref().map(detect_adult_from_text).unwrap_or(false)
@@ -283,7 +444,7 @@ fn parse_series_json(
         .as_deref()
         .map(|raw| parse_content_kind(raw, &script.content_kind))
         .unwrap_or_else(|| script.content_kind.clone());
-    let is_adult = json_is_adult(
+    let is_adult = detect_adult_from_json(
         val,
         api.series_adult_path
             .as_deref()
@@ -577,7 +738,9 @@ pub fn parse_search_html(
             })
         });
 
-        let is_adult = script.default_adult || detect_adult_from_text(&title);
+        let is_adult = script.default_adult
+            || detect_adult_from_text(&title)
+            || detect_adult_from_html_element(item);
         out.push(SeriesSummary {
             id: url.clone(),
             source_id: script.id.clone(),
@@ -948,18 +1111,36 @@ pub async fn test_script(
 ) -> ScriptTestResult {
     match test_mode {
         "search" => match search_custom(client, script, test_input).await {
-            Ok(items) => ScriptTestResult {
-                ok: !items.is_empty(),
-                mode: "search".into(),
-                summary: format!("Búsqueda completada: {} resultados encontrados.", items.len()),
-                items_found: items.len(),
-                samples: items
-                    .into_iter()
-                    .take(5)
-                    .map(|i| format!("{} → {}", i.title, i.url))
-                    .collect(),
-                error: None,
-            },
+            Ok(items) => {
+                let adult_count = items.iter().filter(|i| i.is_adult).count();
+                let summary = if adult_count > 0 {
+                    format!(
+                        "Búsqueda completada: {} resultados encontrados ({} marcados como +18).",
+                        items.len(),
+                        adult_count
+                    )
+                } else {
+                    format!("Búsqueda completada: {} resultados encontrados.", items.len())
+                };
+                ScriptTestResult {
+                    ok: !items.is_empty(),
+                    mode: "search".into(),
+                    summary,
+                    items_found: items.len(),
+                    samples: items
+                        .into_iter()
+                        .take(5)
+                        .map(|i| {
+                            if i.is_adult {
+                                format!("[+18] {} → {}", i.title, i.url)
+                            } else {
+                                format!("{} → {}", i.title, i.url)
+                            }
+                        })
+                        .collect(),
+                    error: None,
+                }
+            }
             Err(e) => ScriptTestResult {
                 ok: false,
                 mode: "search".into(),
@@ -974,8 +1155,9 @@ pub async fn test_script(
                 ok: !detail.chapters.is_empty(),
                 mode: "series".into(),
                 summary: format!(
-                    "Serie '{}': {} capítulos detectados.",
+                    "Serie '{}' ({}): {} capítulos detectados.",
                     detail.summary.title,
+                    if detail.summary.is_adult { "+18" } else { "Apto" },
                     detail.chapters.len()
                 ),
                 items_found: detail.chapters.len(),
@@ -1097,6 +1279,102 @@ mod tests {
         assert_eq!(parse_content_kind("Novela ligera", &ContentKind::Mixed), ContentKind::Novel);
         assert!(detect_adult_from_text("Manga +18"));
         assert!(!detect_adult_from_text("Shonen Aventura"));
+        assert!(!detect_adult_from_text("Ecchi"));
+        assert!(!detect_adult_from_text("Suggestive"));
+    }
+
+    #[test]
+    fn test_auto_detects_manhwaweb_erotico_without_explicit_path() {
+        let api = JsonApiConfig {
+            search_url: Some("https://api.manhwaweb.com/manhwa/library?buscar={query}".into()),
+            search_items_path: Some("data".into()),
+            item_id_path: Some("real_id".into()),
+            item_title_path: Some("the_real_name".into()),
+            item_cover_path: Some("_imagen".into()),
+            item_kind_path: Some("_tipo".into()),
+            item_adult_path: None,
+            series_url_template: Some("https://api.manhwaweb.com/manhwa/see/{id}".into()),
+            series_title_path: Some("the_real_name".into()),
+            series_adult_path: None,
+            chapters_path: Some("chapters".into()),
+            ..Default::default()
+        };
+        let script = CustomSourceScript {
+            id: "manhwaweb-com".into(),
+            name: "manhwaweb.com".into(),
+            enabled: true,
+            base_url: "https://manhwaweb.com".into(),
+            content_kind: ContentKind::Mixed,
+            default_adult: false,
+            languages: vec!["es".into()],
+            headers: HashMap::new(),
+            feed_url: None,
+            json_api: Some(api.clone()),
+            search: None,
+            series: None,
+            chapter: ChapterRule::default(),
+            notes: String::new(),
+        };
+
+        let search_json = serde_json::json!({
+            "data": [
+                {
+                    "real_id": "countryside_1681701042099",
+                    "the_real_name": "¿Viviremos Juntos en el Campo?",
+                    "_imagen": "https://img.example/1.webp",
+                    "_tipo": "manhwa",
+                    "_erotico": "si",
+                    "_categoris": [6, 12, 17, 30]
+                },
+                {
+                    "real_id": "normal_123",
+                    "the_real_name": "Aventura Ecchi Normal",
+                    "_imagen": "https://img.example/2.webp",
+                    "_tipo": "manga",
+                    "_erotico": "no",
+                    "_categoris": [2, 8, 18, 30]
+                }
+            ]
+        });
+
+        let found = parse_search_json(&search_json, &api, &script);
+        assert_eq!(found.len(), 2);
+        assert!(found[0].is_adult);
+        assert_eq!(found[0].content_rating, ContentRating::Erotica);
+        assert!(!found[1].is_adult);
+        assert_eq!(found[1].content_rating, ContentRating::Safe);
+
+        let detail_json = serde_json::json!({
+            "real_id": "countryside_1681701042099",
+            "the_real_name": "¿Viviremos Juntos en el Campo?",
+            "_erotico": "si",
+            "_categoris": [{ "30": "Ecchi" }],
+            "chapters": []
+        });
+        let detail = parse_series_json(
+            &detail_json,
+            "countryside_1681701042099",
+            "https://api.manhwaweb.com/manhwa/see/countryside_1681701042099",
+            &api,
+            &script,
+        );
+        assert!(detail.summary.is_adult);
+
+        // Ecchi-only tags without _erotico="si" must remain non-adult
+        let ecchi_only_json = serde_json::json!({
+            "real_id": "ecchi_1",
+            "the_real_name": "Comedia Escolar",
+            "_categoris": [{ "30": "Ecchi" }],
+            "chapters": []
+        });
+        let ecchi_detail = parse_series_json(
+            &ecchi_only_json,
+            "ecchi_1",
+            "https://api.manhwaweb.com/manhwa/see/ecchi_1",
+            &api,
+            &script,
+        );
+        assert!(!ecchi_detail.summary.is_adult);
     }
 
     #[test]

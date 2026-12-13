@@ -1,4 +1,33 @@
 const invoke = window.__TAURI__?.core?.invoke;
+const KOFI_URL = "https://ko-fi.com/clarexhareki";
+
+const THEME_LABELS = {
+  dark: "Nocturne",
+  light: "Washi Paper",
+  sepia: "Sepia",
+  sakura: "Sakura",
+};
+const THEME_ORDER = ["dark", "light", "sepia", "sakura"];
+const COLOR_KEYS = [
+  "bg",
+  "surface",
+  "elevated",
+  "border",
+  "text",
+  "muted",
+  "accent",
+  "reader_bg",
+  "reader_bar_bg",
+];
+
+async function openKofi() {
+  try {
+    await invoke("open_external_url", { url: KOFI_URL });
+    showToast("Abriendo Ko-fi en tu navegador. ¡Muchas gracias por apoyar!", "ready");
+  } catch (err) {
+    showToast(`No se pudo abrir Ko-fi: ${err}`);
+  }
+}
 
 const appState = {
   data: null,
@@ -9,6 +38,7 @@ const appState = {
   kindFilter: "all",
   ratingFilter: "all",
   activeLangs: ["es", "en"],
+  batchDownloading: false,
   seq: {
     search: 0,
     detail: 0,
@@ -32,6 +62,7 @@ const appState = {
     widthPct: 78,
     fontSize: 19,
     novelTheme: "dark",
+    readerTheme: "auto",
   },
 };
 
@@ -135,11 +166,27 @@ function safeOrigin(url = "") {
 function proxyImg(url, referer = "") {
   if (!url) return "";
   if (url.startsWith("data:") || url.startsWith("blob:")) return url;
-  const u = encodeURIComponent(url);
-  const r = encodeURIComponent(referer || "");
   const isWin = /windows/i.test(navigator.userAgent || "");
   const base = isWin ? "http://tomo-img.localhost" : "tomo-img://localhost";
+  if (url.startsWith("offline://")) {
+    const rel = encodeURIComponent(url.slice("offline://".length));
+    return `${base}/?offline=${rel}`;
+  }
+  const u = encodeURIComponent(url);
+  const r = encodeURIComponent(referer || "");
   return `${base}/?url=${u}&ref=${r}`;
+}
+
+function formatBytes(bytes = 0) {
+  if (!bytes || bytes <= 0) return "0 KB";
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1) return `${mb.toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function isChapterDownloaded(sourceId, chapterId) {
+  const list = appState.data?.downloads || [];
+  return list.some((d) => d.source_id === sourceId && d.chapter_id === chapterId);
 }
 
 function kindMeta(kind = "manga") {
@@ -165,10 +212,33 @@ function escapeHtml(str = "") {
     .replaceAll('"', "&quot;");
 }
 
+const MASCOT_ASSETS = {
+  loading: { src: "assets/chibi-loading.png", cls: "is-loading", alt: "Shiori cargando" },
+  "empty-library": { src: "assets/chibi-empty-library.png", cls: "is-idle", alt: "Biblioteca vacía" },
+  "empty-history": { src: "assets/chibi-empty-history.png", cls: "is-idle", alt: "Historial vacío" },
+  "no-results": { src: "assets/chibi-no-results.png", cls: "is-idle", alt: "Sin resultados" },
+  ready: { src: "assets/chibi-ready.png", cls: "is-idle", alt: "¡Listo!" },
+};
+
+function renderMascotState(kind, message) {
+  const meta = MASCOT_ASSETS[kind] || MASCOT_ASSETS["no-results"];
+  return `<div class="empty-state"><img class="mascot-chibi ${meta.cls}" src="${meta.src}" alt="${meta.alt}" /><div class="mascot-text">${escapeHtml(message)}</div></div>`;
+}
+
 let toastTimer = null;
-function showToast(msg) {
+function showToast(msg, variant = "auto") {
   const el = document.getElementById("toast");
-  el.textContent = msg;
+  const isSuccess =
+    variant === "ready" ||
+    (variant === "auto" &&
+      /(guardad|sincronizad|activada|añadida|actualizada|disponible|encontraron \d+ fuente|preferencia)/i.test(
+        msg
+      ));
+  if (isSuccess) {
+    el.innerHTML = `<img class="toast-chibi" src="${MASCOT_ASSETS.ready.src}" alt="" /><span>${escapeHtml(msg)}</span>`;
+  } else {
+    el.textContent = msg;
+  }
   el.classList.remove("hidden");
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.add("hidden"), 3200);
@@ -189,14 +259,130 @@ function switchView(viewName) {
   });
 
   if (viewName === "library") renderLibrary();
+  if (viewName === "downloads") renderDownloads();
   if (viewName === "history") renderHistory();
   if (viewName === "settings") renderSettingsLists();
 }
 
-function applyTheme(theme) {
-  document.documentElement.setAttribute("data-theme", theme);
+function parseHexColor(hex) {
+  if (typeof hex !== "string") return null;
+  const m = hex.trim().match(/^#([0-9a-f]{6})$/i);
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+}
+
+function isLightHex(hex) {
+  const rgb = parseHexColor(hex);
+  if (!rgb) return false;
+  const lum = (0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b) / 255;
+  return lum > 0.56;
+}
+
+function shiftHex(hex, delta) {
+  const rgb = parseHexColor(hex);
+  if (!rgb) return hex;
+  const clamp = (v) => Math.max(0, Math.min(255, Math.round(v + delta)));
+  const toHex = (v) => clamp(v).toString(16).padStart(2, "0");
+  return `#${toHex(rgb.r)}${toHex(rgb.g)}${toHex(rgb.b)}`;
+}
+
+function rgbStringToHex(str) {
+  if (!str) return "#000000";
+  const trimmed = str.trim();
+  if (/^#[0-9a-f]{6}$/i.test(trimmed)) return trimmed.toLowerCase();
+  const m = trimmed.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/i);
+  if (!m) return "#000000";
+  const toHex = (v) => Math.max(0, Math.min(255, Number(v))).toString(16).padStart(2, "0");
+  return `#${toHex(m[1])}${toHex(m[2])}${toHex(m[3])}`;
+}
+
+function applyTheme(theme = "dark", customColors = null, readerTheme = null) {
+  const safeTheme = THEME_LABELS[theme] ? theme : "dark";
+  const colors = customColors ?? appState.data?.settings?.custom_colors ?? {};
+  const rTheme = readerTheme ?? appState.data?.settings?.reader_theme ?? "auto";
+  const root = document.documentElement;
+
+  root.setAttribute("data-theme", safeTheme);
+
+  const managedVars = [
+    "--bg",
+    "--surface",
+    "--elevated",
+    "--border",
+    "--text",
+    "--muted",
+    "--accent",
+    "--accent-hover",
+    "--accent-soft",
+    "--accent-fg",
+    "--reader-bg",
+    "--reader-bar-bg",
+    "--reader-bar-border",
+    "--reader-text",
+    "--reader-muted",
+  ];
+  managedVars.forEach((v) => root.style.removeProperty(v));
+
+  for (const key of COLOR_KEYS) {
+    const val = colors?.[key];
+    if (parseHexColor(val)) {
+      root.style.setProperty(`--${key.replaceAll("_", "-")}`, val);
+    }
+  }
+
+  if (parseHexColor(colors?.accent)) {
+    const rgb = parseHexColor(colors.accent);
+    const lightAccent = isLightHex(colors.accent);
+    root.style.setProperty("--accent-hover", shiftHex(colors.accent, lightAccent ? -18 : 18));
+    root.style.setProperty("--accent-soft", `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0.16)`);
+    root.style.setProperty("--accent-fg", lightAccent ? "#141414" : "#fffdf8");
+  }
+
+  const readerBarRef = parseHexColor(colors?.reader_bar_bg)
+    ? colors.reader_bar_bg
+    : parseHexColor(colors?.reader_bg)
+      ? colors.reader_bg
+      : null;
+  if (readerBarRef) {
+    const lightBar = isLightHex(readerBarRef);
+    root.style.setProperty("--reader-text", lightBar ? "#191816" : "#eceae3");
+    root.style.setProperty("--reader-muted", lightBar ? "#5a564d" : "#a19e95");
+    root.style.setProperty("--reader-bar-border", shiftHex(readerBarRef, lightBar ? -32 : 28));
+  }
+
+  const overlay = document.getElementById("reader-overlay");
+  if (overlay) {
+    if (rTheme && rTheme !== "auto") {
+      overlay.setAttribute("data-reader-theme", rTheme);
+    } else {
+      overlay.removeAttribute("data-reader-theme");
+    }
+  }
+  appState.reader.readerTheme = rTheme;
+
   const btn = document.getElementById("btn-theme-toggle");
-  btn.textContent = theme === "dark" ? "Tema: Nocturne" : "Tema: Washi Paper";
+  if (btn) {
+    const hasCustom = Object.keys(colors || {}).length > 0;
+    btn.textContent = `Tema: ${THEME_LABELS[safeTheme]}${hasCustom ? " · Custom" : ""}`;
+  }
+
+  document.querySelectorAll("#theme-preset-pills .pill").forEach((p) => {
+    p.classList.toggle("active", p.dataset.themePreset === safeTheme);
+  });
+
+  const prefReaderSel = document.getElementById("pref-reader-theme");
+  if (prefReaderSel) prefReaderSel.value = rTheme;
+  const readerBgSel = document.getElementById("reader-bg-select");
+  if (readerBgSel) readerBgSel.value = rTheme;
+
+  const computed = getComputedStyle(root);
+  document.querySelectorAll("#color-customizer-grid input[data-color-key]").forEach((input) => {
+    const key = input.dataset.colorKey;
+    const cssVar = `--${key.replaceAll("_", "-")}`;
+    const raw = colors?.[key] || computed.getPropertyValue(cssVar);
+    input.value = rgbStringToHex(raw);
+  });
 }
 
 function expandLangCodes() {
@@ -214,7 +400,11 @@ async function refreshState() {
   appState.data = await invoke("get_app_state");
   appState.sources = await invoke("list_sources");
 
-  applyTheme(appState.data.settings.theme || "dark");
+  applyTheme(
+    appState.data.settings.theme || "dark",
+    appState.data.settings.custom_colors || {},
+    appState.data.settings.reader_theme || "auto"
+  );
   appState.reader.mode = appState.data.settings.default_manga_mode || "webtoon";
   appState.reader.fontSize = appState.data.settings.novel_font_size || 19;
   appState.reader.novelTheme = appState.data.settings.novel_theme || "dark";
@@ -247,6 +437,8 @@ async function refreshState() {
   }
 
   document.getElementById("nav-lib-count").textContent = String(appState.data.library.length);
+  const dlBadge = document.getElementById("nav-dl-count");
+  if (dlBadge) dlBadge.textContent = String((appState.data.downloads || []).length);
   document.getElementById("pref-manga-mode").value = appState.reader.mode;
 
   const sel = document.getElementById("source-select");
@@ -274,7 +466,7 @@ async function runSearch() {
   statusEl.textContent = query ? `Buscando "${query}"…` : "Cargando catálogo popular…";
   warnEl.classList.add("hidden");
   warnEl.textContent = "";
-  grid.innerHTML = `<div class="empty-state">Consultando fuentes limpias desde Rust…</div>`;
+  grid.innerHTML = renderMascotState("loading", "Consultando fuentes limpias…");
 
   try {
     const res = await invoke("search_catalog", {
@@ -300,13 +492,13 @@ async function runSearch() {
   } catch (err) {
     if (mySeq !== appState.seq.search) return;
     statusEl.textContent = "Error al buscar.";
-    grid.innerHTML = `<div class="empty-state">${escapeHtml(err)}</div>`;
+    grid.innerHTML = renderMascotState("no-results", err);
   }
 }
 
-function renderCardsGrid(container, items, emptyText) {
+function renderCardsGrid(container, items, emptyText, emptyKind = "no-results") {
   if (!items || items.length === 0) {
-    container.innerHTML = `<div class="empty-state">${escapeHtml(emptyText)}</div>`;
+    container.innerHTML = renderMascotState(emptyKind, emptyText);
     return;
   }
 
@@ -361,15 +553,121 @@ function renderLibrary() {
   renderCardsGrid(
     grid,
     items,
-    "Tu biblioteca está vacía. Abre cualquier manga, manhwa o novela y pulsa 'Guardar en Biblioteca'."
+    "Tu biblioteca está vacía. Abre cualquier manga, manhwa o novela y pulsa 'Guardar en Biblioteca'.",
+    "empty-library"
   );
+}
+
+function renderDownloads() {
+  const listEl = document.getElementById("downloads-list");
+  const chipEl = document.getElementById("downloads-storage-chip");
+  const downloads = appState.data?.downloads || [];
+
+  const totalBytes = downloads.reduce((acc, d) => acc + (d.size_bytes || 0), 0);
+  if (chipEl) {
+    chipEl.textContent = `${downloads.length} capítulo${downloads.length === 1 ? "" : "s"} · ${formatBytes(totalBytes)}`;
+  }
+
+  if (downloads.length === 0) {
+    listEl.innerHTML = renderMascotState(
+      "empty-library",
+      "Aún no tienes capítulos descargados. Abre cualquier serie y pulsa ⬇ en los capítulos que quieras leer sin conexión."
+    );
+    return;
+  }
+
+  const groups = new Map();
+  for (const d of downloads) {
+    if (!groups.has(d.series_key)) {
+      groups.set(d.series_key, {
+        seriesKey: d.series_key,
+        series: d.series,
+        chapters: [],
+        bytes: 0,
+      });
+    }
+    const g = groups.get(d.series_key);
+    g.chapters.push(d);
+    g.bytes += d.size_bytes || 0;
+  }
+
+  const groupArr = [...groups.values()];
+  listEl.innerHTML = groupArr
+    .map((g, idx) => {
+      const cover = g.series.cover_url
+        ? `<img class="download-cover-thumb" src="${proxyImg(g.series.cover_url, safeOrigin(g.series.url))}" alt="${escapeHtml(g.series.title)}" loading="lazy" />`
+        : `<div class="download-cover-thumb"></div>`;
+      return `
+        <div class="download-series-card">
+          <div class="download-series-left">
+            ${cover}
+            <div>
+              <div class="chapter-main">${escapeHtml(g.series.title)}</div>
+              <div class="chapter-sub">
+                ${g.chapters.length} capítulo${g.chapters.length === 1 ? "" : "s"} offline · ${formatBytes(g.bytes)}
+              </div>
+            </div>
+          </div>
+          <div class="btn-row">
+            <button class="btn-primary btn-sm" data-open-offline="${idx}">Abrir offline</button>
+            <button class="btn-danger btn-sm" data-del-offline-series="${escapeHtml(g.seriesKey)}">Eliminar</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  listEl.querySelectorAll("[data-open-offline]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const g = groupArr[Number(btn.dataset.openOffline)];
+      if (!g) return;
+      const offlineDetail = {
+        summary: g.series,
+        chapters: g.chapters.map((d) => ({
+          id: d.chapter_id,
+          source_id: d.source_id,
+          source_name: d.source_name,
+          title: d.chapter_title,
+          number: null,
+          language: d.language,
+          url: d.chapter_url,
+          published_at: "Guardado offline",
+          scanlation_group: null,
+          external_url: null,
+        })),
+        source_errors: [],
+      };
+      appState.currentDetail = offlineDetail;
+      appState.detailFilter = { source: "all", lang: "all", sortAsc: false };
+      switchView("detail");
+      document.getElementById("btn-toggle-bookmark").textContent = isBookmarked(g.series)
+        ? "✓ En Biblioteca"
+        : "Guardar en Biblioteca";
+      renderSeriesDetail(offlineDetail);
+    });
+  });
+
+  listEl.querySelectorAll("[data-del-offline-series]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const seriesKey = btn.dataset.delOfflineSeries;
+      btn.disabled = true;
+      try {
+        await invoke("delete_downloaded_series", { seriesKey });
+        await refreshState();
+        renderDownloads();
+        showToast("Descargas de la serie eliminadas.");
+      } catch (err) {
+        showToast(`Error eliminando descargas: ${err}`);
+      }
+    });
+  });
 }
 
 function renderHistory() {
   const list = document.getElementById("history-list");
   const entries = appState.data?.history || [];
   if (entries.length === 0) {
-    list.innerHTML = `<div class="empty-state">Aún no has leído ningún capítulo.</div>`;
+    list.innerHTML = renderMascotState("empty-history", "Aún no has leído ningún capítulo.");
     return;
   }
 
@@ -410,9 +708,10 @@ async function openSeriesDetail(series) {
   const container = document.getElementById("detail-content");
   const srcList = series.sources && series.sources.length > 0 ? series.sources : null;
   const srcCount = srcList ? srcList.length : 1;
-  container.innerHTML = `<div class="empty-state">Cargando capítulos de ${escapeHtml(series.title)}${
-    srcCount > 1 ? ` desde ${srcCount} fuentes` : ""
-  }…</div>`;
+  container.innerHTML = renderMascotState(
+    "loading",
+    `Cargando capítulos de ${series.title}${srcCount > 1 ? ` desde ${srcCount} fuentes` : ""}…`
+  );
 
   try {
     const detail = await invoke("get_series_detail", {
@@ -435,7 +734,7 @@ async function openSeriesDetail(series) {
     renderSeriesDetail(detail);
   } catch (err) {
     if (mySeq !== appState.seq.detail) return;
-    container.innerHTML = `<div class="empty-state">Error cargando serie: ${escapeHtml(err)}</div>`;
+    container.innerHTML = renderMascotState("no-results", `Error cargando serie: ${err}`);
   }
 }
 
@@ -548,7 +847,7 @@ function renderSeriesDetail(detail) {
 
   const chaptersHtml =
     visibleChapters.length === 0
-      ? `<div class="empty-state">No hay capítulos disponibles con los filtros seleccionados.</div>`
+      ? renderMascotState("no-results", "No hay capítulos disponibles con los filtros seleccionados.")
       : visibleChapters
           .map((ch, idx) => {
             const srcName = ch.source_name || ch.source_id;
@@ -556,9 +855,13 @@ function renderSeriesDetail(detail) {
               ch.scanlation_group &&
               ch.scanlation_group.toLowerCase() !== srcName.toLowerCase();
             const isExternal = Boolean(ch.external_url);
+            const downloaded = !isExternal && isChapterDownloaded(ch.source_id, ch.id);
             const actionPill = isExternal
               ? `<span class="tag-pill chapter-external">Externo ↗</span>`
-              : `<span class="tag-pill">${readSet.has(ch.id) ? "Leído" : "Leer →"}</span>`;
+              : `<div class="chapter-actions">
+                  <button type="button" class="btn-dl-chapter ${downloaded ? "is-downloaded" : ""}" data-dl-idx="${idx}" title="${downloaded ? "Guardado offline (clic para eliminar)" : "Descargar para leer offline"}">${downloaded ? "✓ Offline" : "⬇"}</button>
+                  <span class="tag-pill">${readSet.has(ch.id) ? "Leído" : "Leer →"}</span>
+                </div>`;
             return `
           <div class="chapter-row ${readSet.has(ch.id) ? "read" : ""}" data-ch-idx="${idx}">
             <div>
@@ -605,6 +908,13 @@ function renderSeriesDetail(detail) {
           <button class="btn-ghost btn-sm" id="btn-sort-chapters">${
             appState.detailFilter.sortAsc ? "Más antiguos ↑" : "Más nuevos ↓"
           }</button>
+          ${
+            visibleChapters.some((c) => !c.external_url)
+              ? `<button class="btn-secondary btn-sm" id="btn-download-visible">${
+                  appState.batchDownloading ? "Detener descarga" : "⬇ Descargar visibles"
+                }</button>`
+              : ""
+          }
           ${
             visibleChapters.length > 0
               ? `<button class="btn-primary btn-sm" id="btn-read-first">Empezar desde el primero</button>`
@@ -658,6 +968,70 @@ function renderSeriesDetail(detail) {
       if (ch) openChapter(ch);
     });
   });
+
+  container.querySelectorAll(".btn-dl-chapter").forEach((btn) => {
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const ch = visibleChapters[Number(btn.dataset.dlIdx)];
+      if (!ch) return;
+      const downloaded = isChapterDownloaded(ch.source_id, ch.id);
+      btn.disabled = true;
+      btn.textContent = downloaded ? "…" : "⬇…";
+      try {
+        if (downloaded) {
+          await invoke("delete_downloaded_chapter", {
+            sourceId: ch.source_id,
+            chapterId: ch.id,
+          });
+          await refreshState();
+          showToast(`Capítulo eliminado del modo offline.`);
+        } else {
+          await invoke("download_chapter", { series: summary, chapter: ch });
+          await refreshState();
+          showToast(`"${ch.title}" guardado para leer offline.`, "ready");
+        }
+        renderSeriesDetail(detail);
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = downloaded ? "✓ Offline" : "⬇";
+        showToast(`Error offline: ${err}`);
+      }
+    });
+  });
+
+  const dlVisibleBtn = document.getElementById("btn-download-visible");
+  if (dlVisibleBtn) {
+    dlVisibleBtn.addEventListener("click", async () => {
+      if (appState.batchDownloading) {
+        appState.batchDownloading = false;
+        dlVisibleBtn.textContent = "Deteniendo…";
+        return;
+      }
+      const pending = visibleChapters.filter(
+        (c) => !c.external_url && !isChapterDownloaded(c.source_id, c.id)
+      );
+      if (pending.length === 0) {
+        return showToast("Todos los capítulos visibles ya están guardados offline.");
+      }
+      appState.batchDownloading = true;
+      let okCount = 0;
+      for (let i = 0; i < pending.length; i++) {
+        if (!appState.batchDownloading) break;
+        const ch = pending[i];
+        dlVisibleBtn.textContent = `Descargando ${i + 1}/${pending.length} (Cancelar)`;
+        try {
+          await invoke("download_chapter", { series: summary, chapter: ch });
+          okCount++;
+          await refreshState();
+        } catch (err) {
+          showToast(`Error en "${ch.title}": ${err}`);
+        }
+      }
+      appState.batchDownloading = false;
+      showToast(`Descargados ${okCount} capítulo(s) para modo offline.`, "ready");
+      if (appState.currentDetail) renderSeriesDetail(appState.currentDetail);
+    });
+  }
 
   const firstBtn = document.getElementById("btn-read-first");
   if (firstBtn) {
@@ -714,10 +1088,12 @@ async function openChapterAt(index) {
   overlay.classList.remove("hidden");
   const srcLabel = ch.source_name || ch.source_id;
   document.getElementById("reader-series-title").textContent = series.title;
+  const offlineTag = isChapterDownloaded(ch.source_id, ch.id) ? " · Offline" : "";
   document.getElementById("reader-chapter-title").textContent = `${ch.title} · ${srcLabel} (${(
     ch.language || ""
-  ).toUpperCase()})`;
-  document.getElementById("reader-stage").innerHTML = `<div class="empty-state">Cargando capítulo limpio…</div>`;
+  ).toUpperCase()})${offlineTag}`;
+  syncReaderDownloadBtn();
+  document.getElementById("reader-stage").innerHTML = renderMascotState("loading", "Cargando capítulo limpio…");
 
   try {
     const content = await invoke("get_chapter_content", {
@@ -744,7 +1120,7 @@ async function openChapterAt(index) {
     await refreshState();
   } catch (err) {
     if (mySeq !== appState.seq.chapter) return;
-    document.getElementById("reader-stage").innerHTML = `<div class="empty-state">Error cargando capítulo: ${escapeHtml(err)}</div>`;
+    document.getElementById("reader-stage").innerHTML = renderMascotState("no-results", `Error cargando capítulo: ${err}`);
   }
 }
 
@@ -788,7 +1164,7 @@ function renderReaderContent() {
 
   if (pages.length === 0) {
     document.getElementById("reader-page-counter").textContent = "0 / 0";
-    stage.innerHTML = `<div class="empty-state">No se encontraron páginas de imagen para este capítulo.</div>`;
+    stage.innerHTML = renderMascotState("no-results", "No se encontraron páginas de imagen para este capítulo.");
     return;
   }
 
@@ -824,6 +1200,22 @@ function renderReaderContent() {
   }
 }
 
+function syncReaderDownloadBtn() {
+  const btn = document.getElementById("btn-reader-download");
+  if (!btn) return;
+  const ch = appState.reader.chapters?.[appState.reader.chapterIndex];
+  if (!ch || !appState.reader.series?.id) {
+    btn.classList.add("hidden");
+    return;
+  }
+  btn.classList.remove("hidden");
+  const downloaded = isChapterDownloaded(ch.source_id, ch.id);
+  btn.textContent = downloaded ? "✓ Offline" : "⬇ Offline";
+  btn.title = downloaded
+    ? "Guardado offline (clic para eliminar)"
+    : "Descargar capítulo para leer sin conexión";
+}
+
 function stepPage(delta) {
   const content = appState.reader.content;
   if (!content || content.type !== "images") return;
@@ -835,62 +1227,103 @@ function stepPage(delta) {
 }
 
 // ==========================================
-// SETTINGS: DETECTOR & CUSTOM SCRIPTS
+// SETTINGS: SIMPLE WEB IMPORT & ADVANCED EDITOR
 // ==========================================
+function openAdvancedEditorWithScript(script, testUrl = "", testMode = "series") {
+  const drawer = document.getElementById("advanced-source-drawer");
+  if (drawer) drawer.open = true;
+  if (script) {
+    document.getElementById("script-editor").value = JSON.stringify(script, null, 2);
+  }
+  if (testUrl) document.getElementById("test-input").value = testUrl;
+  if (testMode) document.getElementById("test-mode").value = testMode;
+  drawer?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
 async function runDetector() {
   const url = document.getElementById("detect-url-input").value.trim();
-  if (!url) return showToast("Ingresa una URL para analizar.");
+  if (!url) return showToast("Pega el enlace de una web para probarlo.");
 
   const box = document.getElementById("detect-result");
   box.classList.remove("hidden");
-  box.innerHTML = `Analizando estructura HTML/Feed de <strong>${escapeHtml(url)}</strong>…`;
+  box.innerHTML = `Probando enlace <strong>${escapeHtml(url)}</strong>…`;
 
   try {
     const report = await invoke("detect_source_url", { url });
     appState.lastDetection = report;
 
     const badgeClass = `support-${report.support_level}`;
+    const levelLabels = {
+      compatible: "Compatible",
+      partial: "Parcial",
+      blocked: "Bloqueada",
+      unsupported: "No compatible",
+    };
     const sel = report.suggested_selectors || {};
     const previewHtml =
       report.preview_items && report.preview_items.length
         ? `<ul class="preview-list">${report.preview_items.map((x) => `<li>${escapeHtml(x)}</li>`).join("")}</ul>`
         : `<div class="muted">Sin vista previa extraída.</div>`;
 
+    const summaryChips = [];
+    if (report.stats.chapter_link_count > 0)
+      summaryChips.push(`<span class="stat-chip">${report.stats.chapter_link_count} capítulos</span>`);
+    if (report.stats.image_count > 0)
+      summaryChips.push(`<span class="stat-chip">${report.stats.image_count} imágenes</span>`);
+    if (report.stats.word_count > 120)
+      summaryChips.push(`<span class="stat-chip">${report.stats.word_count} palabras</span>`);
+    if (report.stats.feed_entries > 0)
+      summaryChips.push(`<span class="stat-chip">${report.stats.feed_entries} entradas</span>`);
+    const adultField =
+      report.generated_script?.json_api?.item_adult_path ||
+      report.generated_script?.json_api?.series_adult_path;
+    if (adultField) {
+      summaryChips.push(`<span class="stat-chip">Filtro +18: ${escapeHtml(adultField)}</span>`);
+    } else if (report.generated_script?.default_adult) {
+      summaryChips.push(`<span class="stat-chip">Sitio +18</span>`);
+    }
+
+    const canAdd = report.support_level === "compatible" || report.support_level === "partial";
+    let actionsHtml = "";
+    if (report.detected_kind === "builtin") {
+      actionsHtml = `<button class="btn-primary btn-sm" id="btn-enable-builtin-source">Activar fuente integrada</button>`;
+    } else {
+      const parts = [];
+      if (report.support_level === "compatible" && report.stats.chapter_link_count > 0) {
+        parts.push(`<button class="btn-primary btn-sm" id="btn-save-and-open-series">Agregar y abrir</button>`);
+        parts.push(`<button class="btn-secondary btn-sm" id="btn-quick-add-source">Solo agregar</button>`);
+      } else if (canAdd) {
+        parts.push(`<button class="btn-primary btn-sm" id="btn-quick-add-source">Agregar fuente</button>`);
+        if (report.support_level === "compatible") {
+          parts.push(`<button class="btn-secondary btn-sm" id="btn-read-detected-direct">Leer ahora</button>`);
+        }
+      }
+      parts.push(`<button class="btn-ghost btn-sm" id="btn-load-detected-script">Avanzado</button>`);
+      actionsHtml = parts.join("");
+    }
+
     box.innerHTML = `
       <div class="panel-head" style="margin-bottom:0">
         <div>
-          <span class="support-badge ${badgeClass}">${escapeHtml(report.support_level)}</span>
+          <span class="support-badge ${badgeClass}">${escapeHtml(levelLabels[report.support_level] || report.support_level)}</span>
           <strong style="margin-left:8px">${escapeHtml(report.site_name)}</strong>
-          <span class="muted"> (HTTP ${report.status_code} · tipo: ${escapeHtml(report.detected_kind)})</span>
         </div>
-        <div class="btn-row">
-          ${
-            report.detected_kind === "builtin"
-              ? `<button class="btn-primary btn-sm" id="btn-enable-builtin-source">Activar Fuente Integrada</button>`
-              : `<button class="btn-secondary btn-sm" id="btn-load-detected-script">Ver Script en Editor</button>
-          ${report.support_level === "compatible" && report.stats.chapter_link_count > 0 ? `<button class="btn-primary btn-sm" id="btn-save-and-open-series">Guardar Fuente y Abrir Serie</button>` : ""}
-          ${report.support_level === "compatible" && report.stats.chapter_link_count === 0 ? `<button class="btn-primary btn-sm" id="btn-read-detected-direct">Leer URL Directamente</button>` : ""}`
-          }
-        </div>
+        <div class="btn-row">${actionsHtml}</div>
       </div>
 
       <div>${escapeHtml(report.support_reason)}</div>
 
-      <div class="stats-row">
-        <span class="stat-chip">Imágenes: ${report.stats.image_count}</span>
-        <span class="stat-chip">Capítulos: ${report.stats.chapter_link_count}</span>
-        <span class="stat-chip">Párrafos: ${report.stats.paragraph_count}</span>
-        <span class="stat-chip">Palabras: ${report.stats.word_count}</span>
-        <span class="stat-chip">Feed: ${report.stats.feed_entries}</span>
-      </div>
+      ${summaryChips.length ? `<div class="stats-row">${summaryChips.join("")}</div>` : ""}
 
-      <div class="muted small-note">
-        Selectores sugeridos → Imágenes: <code>${escapeHtml(sel.images || "—")}</code> ·
-        Texto novela: <code>${escapeHtml(sel.novel_text || "—")}</code> ·
-        Capítulos: <code>${escapeHtml(sel.chapter_list || "—")}</code>
-      </div>
-
-      ${previewHtml}
+      <details class="detect-tech-details">
+        <summary>Ver detalles técnicos (HTTP ${report.status_code} · ${escapeHtml(report.detected_kind)})</summary>
+        <div class="muted small-note" style="margin-top:8px">
+          Selectores → Imágenes: <code>${escapeHtml(sel.images || "—")}</code> ·
+          Texto: <code>${escapeHtml(sel.novel_text || "—")}</code> ·
+          Capítulos: <code>${escapeHtml(sel.chapter_list || "—")}</code>
+        </div>
+        ${previewHtml}
+      </details>
     `;
 
     const enableBuiltinBtn = document.getElementById("btn-enable-builtin-source");
@@ -904,7 +1337,7 @@ async function runDetector() {
           await invoke("update_settings", { settings });
           await refreshState();
           renderSettingsLists();
-          showToast(`Fuente integrada "${report.site_name}" activada.`);
+          showToast(`Fuente "${report.site_name}" activada.`);
         } else {
           showToast(`"${report.site_name}" ya está activa en tus fuentes.`);
         }
@@ -912,14 +1345,29 @@ async function runDetector() {
       });
     }
 
+    const quickAddBtn = document.getElementById("btn-quick-add-source");
+    if (quickAddBtn) {
+      quickAddBtn.addEventListener("click", async () => {
+        try {
+          await invoke("save_custom_source", { script: report.generated_script });
+          await refreshState();
+          renderSettingsLists();
+          showToast(`Fuente "${report.generated_script.name}" agregada correctamente.`, "ready");
+        } catch (e) {
+          showToast(`Error agregando fuente: ${e}`);
+        }
+      });
+    }
+
     const loadScriptBtn = document.getElementById("btn-load-detected-script");
     if (loadScriptBtn) {
       loadScriptBtn.addEventListener("click", () => {
-        document.getElementById("script-editor").value = JSON.stringify(report.generated_script, null, 2);
-        document.getElementById("test-input").value = report.final_url;
-        document.getElementById("test-mode").value =
-          report.stats.chapter_link_count >= 1 ? "series" : "chapter";
-        showToast("Script cargado en el editor. Puedes probarlo o guardarlo.");
+        openAdvancedEditorWithScript(
+          report.generated_script,
+          report.final_url,
+          report.stats.chapter_link_count >= 1 ? "series" : "chapter"
+        );
+        showToast("Conector cargado en opciones avanzadas.");
       });
     }
 
@@ -930,7 +1378,7 @@ async function runDetector() {
           await invoke("save_custom_source", { script: report.generated_script });
           await refreshState();
           renderSettingsLists();
-          showToast(`Fuente "${report.generated_script.name}" guardada. Abriendo capítulos…`);
+          showToast(`Fuente "${report.generated_script.name}" agregada. Abriendo capítulos…`);
           const tpl = report.generated_script.json_api?.series_url_template || "";
           let canonicalId = report.final_url;
           if (tpl.includes("{id}")) {
@@ -950,7 +1398,7 @@ async function runDetector() {
             kind: report.generated_script.content_kind,
           });
         } catch (e) {
-          showToast(`Error guardando fuente: ${e}`);
+          showToast(`Error agregando fuente: ${e}`);
         }
       });
     }
@@ -969,6 +1417,7 @@ async function runDetector() {
           appState.reader.content = content;
           document.getElementById("reader-series-title").textContent = report.site_name;
           document.getElementById("reader-chapter-title").textContent = report.page_title;
+          syncReaderDownloadBtn();
           document.getElementById("reader-overlay").classList.remove("hidden");
           renderReaderContent();
         } catch (e) {
@@ -1000,7 +1449,7 @@ async function runScriptTest() {
   }
 
   out.classList.remove("hidden");
-  out.textContent = "Ejecutando prueba del script en Rust…";
+  out.textContent = "Probando conexión con la web…";
 
   try {
     const res = await invoke("test_source_script", { script, testInput, testMode });
@@ -1096,8 +1545,8 @@ function renderSettingsLists() {
     btn.addEventListener("click", () => {
       const script = appState.data.custom_sources.find((c) => c.id === btn.dataset.editSrc);
       if (script) {
-        document.getElementById("script-editor").value = JSON.stringify(script, null, 2);
-        showToast(`Editando script "${script.name}"`);
+        openAdvancedEditorWithScript(script, script.base_url || "", "series");
+        showToast(`Editando "${script.name}" en opciones avanzadas.`);
       }
     });
   });
@@ -1162,12 +1611,83 @@ function bindEvents() {
   });
 
   document.getElementById("btn-theme-toggle").addEventListener("click", async () => {
-    const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
-    applyTheme(next);
-    const settings = structuredClone(appState.data.settings);
-    settings.theme = next;
-    await invoke("update_settings", { settings });
-    await refreshState();
+    const current = document.documentElement.getAttribute("data-theme") || "dark";
+    const idx = THEME_ORDER.indexOf(current);
+    const next = THEME_ORDER[(idx + 1) % THEME_ORDER.length];
+    applyTheme(next, appState.data?.settings?.custom_colors || {}, appState.reader.readerTheme);
+    await persistSettingsPatch({ theme: next });
+  });
+
+  document.getElementById("btn-kofi-sidebar")?.addEventListener("click", openKofi);
+  document.getElementById("btn-kofi-about")?.addEventListener("click", openKofi);
+
+  document.querySelectorAll("#theme-preset-pills .pill").forEach((pill) => {
+    pill.addEventListener("click", async () => {
+      const next = pill.dataset.themePreset;
+      applyTheme(next, {}, appState.reader.readerTheme);
+      await persistSettingsPatch({ theme: next, custom_colors: {} });
+      showToast(`Tema "${THEME_LABELS[next]}" aplicado.`, "ready");
+    });
+  });
+
+  document.getElementById("pref-reader-theme")?.addEventListener("change", async (e) => {
+    const val = e.target.value;
+    applyTheme(appState.data?.settings?.theme || "dark", appState.data?.settings?.custom_colors || {}, val);
+    await persistSettingsPatch({ reader_theme: val });
+    showToast("Fondo del lector actualizado.");
+  });
+
+  document.getElementById("reader-bg-select")?.addEventListener("change", async (e) => {
+    const val = e.target.value;
+    applyTheme(appState.data?.settings?.theme || "dark", appState.data?.settings?.custom_colors || {}, val);
+    await persistSettingsPatch({ reader_theme: val });
+  });
+
+  document.getElementById("btn-reader-download")?.addEventListener("click", async () => {
+    const ch = appState.reader.chapters?.[appState.reader.chapterIndex];
+    const series = appState.reader.series;
+    if (!ch || !series?.id) return;
+    const btn = document.getElementById("btn-reader-download");
+    const downloaded = isChapterDownloaded(ch.source_id, ch.id);
+    btn.disabled = true;
+    btn.textContent = "…";
+    try {
+      if (downloaded) {
+        await invoke("delete_downloaded_chapter", { sourceId: ch.source_id, chapterId: ch.id });
+        await refreshState();
+        showToast("Capítulo eliminado del modo offline.");
+      } else {
+        await invoke("download_chapter", { series, chapter: ch });
+        await refreshState();
+        showToast("Capítulo guardado para leer offline.", "ready");
+      }
+      syncReaderDownloadBtn();
+    } catch (err) {
+      showToast(`Error offline: ${err}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  let colorSaveTimer = null;
+  document.querySelectorAll("#color-customizer-grid input[data-color-key]").forEach((input) => {
+    input.addEventListener("input", () => {
+      const key = input.dataset.colorKey;
+      const nextColors = { ...(appState.data?.settings?.custom_colors || {}), [key]: input.value };
+      if (appState.data?.settings) appState.data.settings.custom_colors = nextColors;
+      applyTheme(appState.data?.settings?.theme || "dark", nextColors, appState.reader.readerTheme);
+      clearTimeout(colorSaveTimer);
+      colorSaveTimer = setTimeout(() => {
+        persistSettingsPatch({ custom_colors: nextColors });
+      }, 250);
+    });
+  });
+
+  document.getElementById("btn-reset-colors")?.addEventListener("click", async () => {
+    const theme = appState.data?.settings?.theme || "dark";
+    applyTheme(theme, {}, "auto");
+    await persistSettingsPatch({ custom_colors: {}, reader_theme: "auto" });
+    showToast("Colores restablecidos al tema predeterminado.", "ready");
   });
 
   document.getElementById("btn-search").addEventListener("click", runSearch);
@@ -1506,8 +2026,43 @@ function bindUpdateProgress() {
   });
 }
 
+function applyMascotPreference() {
+  const show = localStorage.getItem("yomiori_show_mascot") !== "0";
+  document.body.classList.toggle("mascot-hidden", !show);
+  const toggle = document.getElementById("pref-show-mascot");
+  if (toggle) toggle.checked = show;
+}
+
+function applySidebarShioriPreference() {
+  const show = localStorage.getItem("yomiori_show_sidebar_shiori") !== "0";
+  document.body.classList.toggle("sidebar-shiori-hidden", !show);
+  const toggle = document.getElementById("pref-show-sidebar-shiori");
+  if (toggle) toggle.checked = show;
+}
+
 async function init() {
   document.getElementById("script-editor").value = JSON.stringify(TEMPLATE_SCRIPT, null, 2);
+  applyMascotPreference();
+  applySidebarShioriPreference();
+  const mascotToggle = document.getElementById("pref-show-mascot");
+  if (mascotToggle) {
+    mascotToggle.addEventListener("change", (e) => {
+      localStorage.setItem("yomiori_show_mascot", e.target.checked ? "1" : "0");
+      applyMascotPreference();
+      showToast(e.target.checked ? "Shiori activada en la interfaz." : "Shiori oculta.", e.target.checked ? "ready" : "plain");
+    });
+  }
+  const sidebarShioriToggle = document.getElementById("pref-show-sidebar-shiori");
+  if (sidebarShioriToggle) {
+    sidebarShioriToggle.addEventListener("change", (e) => {
+      localStorage.setItem("yomiori_show_sidebar_shiori", e.target.checked ? "1" : "0");
+      applySidebarShioriPreference();
+      showToast(
+        e.target.checked ? "Shiori visible en la barra lateral." : "Shiori oculta en la barra lateral.",
+        e.target.checked ? "ready" : "plain"
+      );
+    });
+  }
   bindEvents();
   bindUpdateProgress();
   await loadAppVersion();

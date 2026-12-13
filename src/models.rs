@@ -342,12 +342,20 @@ fn default_novel_font_size() -> u32 {
     19
 }
 
+fn default_reader_theme() -> String {
+    "auto".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default = "default_languages")]
     pub languages: Vec<String>,
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_reader_theme")]
+    pub reader_theme: String,
+    #[serde(default)]
+    pub custom_colors: HashMap<String, String>,
     #[serde(default = "default_manga_mode")]
     pub default_manga_mode: String,
     #[serde(default = "default_novel_font_size")]
@@ -371,6 +379,8 @@ impl Default for AppSettings {
         Self {
             languages: default_languages(),
             theme: default_theme(),
+            reader_theme: default_reader_theme(),
+            custom_colors: HashMap::new(),
             default_manga_mode: default_manga_mode(),
             novel_font_size: default_novel_font_size(),
             novel_theme: default_theme(),
@@ -381,6 +391,23 @@ impl Default for AppSettings {
             show_external_chapters: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadedChapter {
+    pub series_key: String,
+    pub series: SeriesSummary,
+    pub chapter_id: String,
+    pub chapter_title: String,
+    pub chapter_url: String,
+    pub source_id: String,
+    pub source_name: String,
+    pub language: String,
+    pub content_type: String,
+    pub page_count: usize,
+    pub size_bytes: u64,
+    pub downloaded_at: String,
+    pub rel_dir: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -403,4 +430,6 @@ pub struct AppStateData {
     pub custom_sources: Vec<CustomSourceScript>,
     #[serde(default)]
     pub source_link_cache: HashMap<String, CachedSourceLink>,
+    #[serde(default)]
+    pub downloads: Vec<DownloadedChapter>,
 }

@@ -4,12 +4,14 @@ mod connector;
 mod detector;
 mod merge;
 mod models;
+mod offline;
 mod sources;
 mod storage;
 
 use models::{
-    AppSettings, AppStateData, ChapterContent, ContentKind, CustomSourceScript, DetectionReport,
-    ScriptTestResult, SearchResponse, SeriesDetail, SeriesSourceRef, SeriesSummary, SourceInfo,
+    AppSettings, AppStateData, ChapterContent, ChapterSummary, ContentKind, CustomSourceScript,
+    DetectionReport, DownloadedChapter, ScriptTestResult, SearchResponse, SeriesDetail,
+    SeriesSourceRef, SeriesSummary, SourceInfo,
 };
 use reqwest::Client;
 use std::collections::HashMap;
@@ -21,7 +23,7 @@ use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_updater::UpdaterExt;
 use url::{Host, Url};
 
-const MAX_PROXY_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+pub(crate) const MAX_PROXY_IMAGE_BYTES: usize = 25 * 1024 * 1024;
 
 struct AppCtx {
     client: Client,
@@ -66,7 +68,7 @@ fn is_disallowed_ip(ip: IpAddr) -> bool {
     }
 }
 
-pub fn is_safe_proxy_url(raw: &str) -> Result<Url, &'static str> {
+pub(crate) fn is_safe_proxy_url(raw: &str) -> Result<Url, &'static str> {
     let parsed = Url::parse(raw).map_err(|_| "URL inválida")?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("Solo se permiten URLs http/https");
@@ -100,7 +102,7 @@ pub fn is_safe_proxy_url(raw: &str) -> Result<Url, &'static str> {
     Ok(parsed)
 }
 
-fn has_image_magic(bytes: &[u8]) -> bool {
+pub(crate) fn has_image_magic(bytes: &[u8]) -> bool {
     if bytes.len() < 4 {
         return false;
     }
@@ -287,15 +289,18 @@ async fn search_catalog(
         });
     }
 
+    // Merge matching series across sources first so adult flags propagate across merged entries
+    let mut merged = merge::merge_series_results(results);
+
     // Final +18 content rating filter
     if !state.settings.show_nsfw || rating_f == Some("safe") {
-        results.retain(|item| !item.is_adult);
+        merged.retain(|item| !item.is_adult);
     } else if rating_f == Some("adult") {
-        results.retain(|item| item.is_adult);
+        merged.retain(|item| item.is_adult);
     }
 
     Ok(SearchResponse {
-        items: merge::merge_series_results(results),
+        items: merged,
         warnings,
     })
 }
@@ -834,6 +839,34 @@ async fn find_matching_sources(
     Ok(out)
 }
 
+async fn fetch_chapter_content_online(
+    ctx: &AppCtx,
+    source_id: &str,
+    chapter_id: &str,
+    chapter_title: &str,
+    is_manhwa: bool,
+) -> Result<ChapterContent, String> {
+    match source_id {
+        "mangadex" => {
+            sources::mangadex::get_chapter_content(&ctx.client, chapter_id, chapter_title, is_manhwa)
+                .await
+        }
+        "gutendex" => {
+            sources::gutendex::get_chapter_content(&ctx.client, chapter_id, chapter_title).await
+        }
+        "local" => sources::local::read_local_chapter(chapter_id, chapter_title),
+        other => {
+            let script = ctx
+                .store
+                .get_custom_source(other)
+                .await
+                .ok_or_else(|| format!("Fuente personalizada no encontrada: {other}"))?;
+            connector::get_chapter_content_custom(&ctx.client, &script, chapter_id, chapter_title)
+                .await
+        }
+    }
+}
+
 #[tauri::command]
 async fn get_chapter_content(
     ctx: State<'_, AppCtx>,
@@ -842,25 +875,65 @@ async fn get_chapter_content(
     chapter_title: String,
     is_manhwa: bool,
 ) -> Result<ChapterContent, String> {
-    match source_id.as_str() {
-        "mangadex" => {
-            sources::mangadex::get_chapter_content(&ctx.client, &chapter_id, &chapter_title, is_manhwa)
-                .await
-        }
-        "gutendex" => {
-            sources::gutendex::get_chapter_content(&ctx.client, &chapter_id, &chapter_title).await
-        }
-        "local" => sources::local::read_local_chapter(&chapter_id, &chapter_title),
-        other => {
-            let script = ctx
-                .store
-                .get_custom_source(other)
-                .await
-                .ok_or_else(|| format!("Fuente personalizada no encontrada: {other}"))?;
-            connector::get_chapter_content_custom(&ctx.client, &script, &chapter_id, &chapter_title)
-                .await
+    if let Some(entry) = ctx.store.find_download(&source_id, &chapter_id).await {
+        if let Some(content) = offline::load_offline_chapter(&ctx.store.downloads_root(), &entry) {
+            return Ok(content);
         }
     }
+    fetch_chapter_content_online(&ctx, &source_id, &chapter_id, &chapter_title, is_manhwa).await
+}
+
+#[tauri::command]
+async fn download_chapter(
+    ctx: State<'_, AppCtx>,
+    series: SeriesSummary,
+    chapter: ChapterSummary,
+) -> Result<DownloadedChapter, String> {
+    if chapter.external_url.is_some() {
+        return Err("Los capítulos externos no se pueden descargar.".to_string());
+    }
+    let is_manhwa = matches!(series.kind, ContentKind::Manhwa);
+    let content = fetch_chapter_content_online(
+        &ctx,
+        &chapter.source_id,
+        &chapter.id,
+        &chapter.title,
+        is_manhwa,
+    )
+    .await?;
+    let entry = offline::save_offline_chapter(
+        &ctx.client,
+        &ctx.store.downloads_root(),
+        series,
+        &chapter,
+        content,
+    )
+    .await?;
+    ctx.store.upsert_download(entry).await
+}
+
+#[tauri::command]
+async fn delete_downloaded_chapter(
+    ctx: State<'_, AppCtx>,
+    source_id: String,
+    chapter_id: String,
+) -> Result<(), String> {
+    if let Some(removed) = ctx.store.remove_download(&source_id, &chapter_id).await? {
+        offline::delete_offline_chapter_dir(&ctx.store.downloads_root(), &removed.rel_dir);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn delete_downloaded_series(
+    ctx: State<'_, AppCtx>,
+    series_key: String,
+) -> Result<(), String> {
+    let removed = ctx.store.remove_series_downloads(&series_key).await?;
+    if !removed.is_empty() {
+        offline::delete_offline_series_dir(&ctx.store.downloads_root(), &series_key);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1058,12 +1131,14 @@ fn main() {
     let client = build_http_client();
     let proxy_client = client.clone();
     let store = Arc::new(AppStore::load_default());
+    let downloads_root = store.downloads_root();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppCtx { client, store })
         .register_asynchronous_uri_scheme_protocol("tomo-img", move |_ctx, request, responder| {
             let client = proxy_client.clone();
+            let dl_root = downloads_root.clone();
             let uri_str = request.uri().to_string();
 
             tauri::async_runtime::spawn(async move {
@@ -1072,6 +1147,30 @@ fn main() {
                     .as_ref()
                     .map(|u| u.query_pairs().into_owned().collect())
                     .unwrap_or_default();
+
+                if let Some(rel) = params.get("offline") {
+                    if let Some(file_path) = offline::resolve_offline_asset(&dl_root, rel) {
+                        if let Ok(bytes) = std::fs::read(&file_path) {
+                            let ctype = offline::mime_from_path(&file_path);
+                            responder.respond(
+                                tauri::http::Response::builder()
+                                    .status(200)
+                                    .header("Content-Type", ctype)
+                                    .header("Cache-Control", "public, max-age=86400")
+                                    .body(bytes)
+                                    .unwrap(),
+                            );
+                            return;
+                        }
+                    }
+                    responder.respond(
+                        tauri::http::Response::builder()
+                            .status(404)
+                            .body(Vec::new())
+                            .unwrap(),
+                    );
+                    return;
+                }
 
                 let Some(target) = params.get("url") else {
                     responder.respond(
@@ -1171,6 +1270,9 @@ fn main() {
             get_series_detail,
             find_matching_sources,
             get_chapter_content,
+            download_chapter,
+            delete_downloaded_chapter,
+            delete_downloaded_series,
             detect_source_url,
             test_source_script,
             open_direct_url,

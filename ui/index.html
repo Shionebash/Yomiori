@@ -14,10 +14,10 @@
     <!-- Left Navigation Rail -->
     <aside class="sidebar">
       <button type="button" class="brand" id="btn-brand-home" title="Volver al inicio">
-        <div class="brand-mark">Y</div>
+        <img class="brand-mark-img" src="assets/logo.png" alt="Yomiori" width="38" height="38" />
         <div>
           <div class="brand-name">Yomiori</div>
-          <div class="brand-sub">Shiori Yomu · Rust</div>
+          <div class="brand-sub">Shiori Yomu</div>
         </div>
       </button>
 
@@ -31,21 +31,38 @@
           <span>Biblioteca</span>
           <span class="nav-count" id="nav-lib-count">0</span>
         </button>
+        <button class="nav-btn" data-view="downloads">
+          <span class="nav-ico">⬇</span>
+          <span>Descargas</span>
+          <span class="nav-count" id="nav-dl-count">0</span>
+        </button>
         <button class="nav-btn" data-view="history">
           <span class="nav-ico">◷</span>
           <span>Historial</span>
         </button>
         <button class="nav-btn" data-view="settings">
           <span class="nav-ico">⚙</span>
-          <span>Detector y Fuentes</span>
+          <span>Fuentes y Ajustes</span>
         </button>
       </nav>
+
+      <div class="sidebar-shiori" aria-hidden="true">
+        <img
+          class="sidebar-shiori-img"
+          src="assets/shiori-sidebar.png"
+          alt=""
+          decoding="async"
+        />
+      </div>
 
       <div class="sidebar-footer">
         <div class="shield-badge">
           <span class="shield-dot"></span>
-          <span>Sin popups · Proxy Rust</span>
+          <span>Sin popups · Lectura limpia</span>
         </div>
+        <button type="button" class="btn-kofi btn-sm" id="btn-kofi-sidebar" title="Apoyar a Clarex en Ko-fi">
+          ☕ Apoyar en Ko-fi
+        </button>
         <button class="btn-ghost btn-sm" id="btn-theme-toggle" title="Cambiar tema">
           Tema: Nocturne
         </button>
@@ -106,6 +123,18 @@
         <div class="cards-grid" id="library-grid"></div>
       </section>
 
+      <!-- DOWNLOADS (OFFLINE) VIEW -->
+      <section class="view" id="view-downloads">
+        <header class="section-head">
+          <div>
+            <h1>Descargas Offline</h1>
+            <p class="muted">Capítulos guardados en tu dispositivo para leer sin conexión a internet.</p>
+          </div>
+          <span class="stat-chip" id="downloads-storage-chip">0 capítulos · 0 MB</span>
+        </header>
+        <div class="downloads-list" id="downloads-list"></div>
+      </section>
+
       <!-- HISTORY VIEW -->
       <section class="view" id="view-history">
         <header class="section-head">
@@ -117,65 +146,140 @@
         <div class="history-list" id="history-list"></div>
       </section>
 
-      <!-- SETTINGS / DETECTOR & SCRIPTS VIEW -->
+      <!-- SETTINGS / SOURCES & APPEARANCE VIEW -->
       <section class="view" id="view-settings">
         <header class="section-head">
           <div>
-            <h1>Detector de Páginas y Scripts de Fuentes</h1>
-            <p class="muted">Analiza cualquier URL para verificar soporte sin popups, genera su script conector y agrégalo a tu catálogo.</p>
+            <h1>Fuentes y Ajustes</h1>
+            <p class="muted">Agrega páginas externas pegando su enlace, personaliza todos los colores y ajusta tu experiencia de lectura.</p>
           </div>
         </header>
 
         <div class="settings-grid">
-          <!-- 1. Page Detector -->
+          <!-- 1. Simple External Web Import -->
           <div class="panel panel-wide">
             <div class="panel-head">
-              <h2>1. Detector de Páginas (Verificador de Soporte)</h2>
-              <span class="tag-pill">Solo lectura · Sin JS externo</span>
+              <h2>1. Agregar web externa</h2>
+              <span class="tag-pill">Solo pega el enlace</span>
             </div>
+            <p class="muted small-note">
+              Copia el enlace de una serie, capítulo o sitio web, pégalo abajo para probarlo y agrégalo con un clic.
+            </p>
             <div class="inline-form">
               <input
                 type="url"
                 id="detect-url-input"
                 class="text-input"
-                placeholder="Pega la URL de una página, capítulo o feed RSS/OPDS (https://...)"
+                placeholder="Pega aquí el enlace de la web (https://...)"
               />
-              <button id="btn-detect" class="btn-primary">Analizar Página</button>
+              <button id="btn-detect" class="btn-primary">Probar enlace</button>
             </div>
             <div id="detect-result" class="detect-result hidden"></div>
+
+            <details class="advanced-drawer" id="advanced-source-drawer">
+              <summary>Opciones avanzadas (editor manual de conectores JSON)</summary>
+              <div class="advanced-drawer-body">
+                <div class="panel-head">
+                  <h3>Editor y Probador de Conectores</h3>
+                  <div class="btn-row">
+                    <button id="btn-new-template" class="btn-ghost btn-sm">Plantilla HTML</button>
+                    <button id="btn-new-json-template" class="btn-ghost btn-sm">Plantilla JSON API</button>
+                    <button id="btn-format-json" class="btn-ghost btn-sm">Formatear JSON</button>
+                    <button id="btn-save-script" class="btn-primary btn-sm">Guardar Fuente</button>
+                  </div>
+                </div>
+                <p class="muted small-note">
+                  Ajusta manualmente los selectores CSS o rutas JSON si necesitas afinar una web compleja.
+                </p>
+                <textarea id="script-editor" class="code-editor" spellcheck="false"></textarea>
+
+                <div class="test-runner">
+                  <select id="test-mode" class="select-input">
+                    <option value="chapter">Probar Capítulo (URL)</option>
+                    <option value="series">Probar Serie / Índice (URL)</option>
+                    <option value="search">Probar Búsqueda (Texto)</option>
+                  </select>
+                  <input
+                    type="text"
+                    id="test-input"
+                    class="text-input"
+                    placeholder="URL del capítulo/serie o término de búsqueda..."
+                  />
+                  <button id="btn-test-script" class="btn-secondary">Probar</button>
+                </div>
+                <div id="script-test-output" class="test-output hidden"></div>
+              </div>
+            </details>
           </div>
 
-          <!-- 2. Script Editor & Tester -->
+          <!-- 2. Appearance & Custom Colors -->
           <div class="panel panel-wide">
             <div class="panel-head">
-              <h2>2. Editor y Probador de Scripts Conectores</h2>
-              <div class="btn-row">
-                <button id="btn-new-template" class="btn-ghost btn-sm">Plantilla HTML</button>
-                <button id="btn-new-json-template" class="btn-ghost btn-sm">Plantilla JSON API</button>
-                <button id="btn-format-json" class="btn-ghost btn-sm">Formatear JSON</button>
-                <button id="btn-save-script" class="btn-primary btn-sm">Guardar Fuente</button>
-              </div>
+              <h2>2. Apariencia y Colores Personalizados</h2>
+              <button id="btn-reset-colors" class="btn-ghost btn-sm">Restablecer colores</button>
             </div>
             <p class="muted small-note">
-              Cada script define selectores CSS y reglas seguras (sin ejecutar código arbitrario) para búsqueda, lista de capítulos y extracción de imágenes o texto de novela.
+              Elige un tema predeterminado o personaliza cada color de la interfaz, incluido el fondo claro u oscuro del lector.
             </p>
-            <textarea id="script-editor" class="code-editor" spellcheck="false"></textarea>
-
-            <div class="test-runner">
-              <select id="test-mode" class="select-input">
-                <option value="chapter">Probar Capítulo (URL)</option>
-                <option value="series">Probar Serie / Índice (URL)</option>
-                <option value="search">Probar Búsqueda (Texto)</option>
-              </select>
-              <input
-                type="text"
-                id="test-input"
-                class="text-input"
-                placeholder="URL del capítulo/serie o término de búsqueda para probar el script..."
-              />
-              <button id="btn-test-script" class="btn-secondary">Probar Script</button>
+            <div class="theme-presets-row">
+              <div class="pref-inline">
+                <span class="pref-label">Tema base</span>
+                <div class="pill-group" id="theme-preset-pills">
+                  <button type="button" class="pill" data-theme-preset="dark">Nocturne (Oscuro)</button>
+                  <button type="button" class="pill" data-theme-preset="light">Washi Paper (Claro)</button>
+                  <button type="button" class="pill" data-theme-preset="sepia">Sepia</button>
+                  <button type="button" class="pill" data-theme-preset="sakura">Sakura (Claro)</button>
+                </div>
+              </div>
+              <div class="pref-inline">
+                <label class="pref-label" for="pref-reader-theme">Fondo al leer</label>
+                <select id="pref-reader-theme" class="select-input select-sm">
+                  <option value="auto">Seguir tema de la app</option>
+                  <option value="dark">Oscuro</option>
+                  <option value="light">Claro (Papel)</option>
+                  <option value="sepia">Sepia</option>
+                </select>
+              </div>
             </div>
-            <div id="script-test-output" class="test-output hidden"></div>
+
+            <div class="color-customizer-grid" id="color-customizer-grid">
+              <label class="color-picker-item">
+                <input type="color" data-color-key="bg" />
+                <span>Fondo principal</span>
+              </label>
+              <label class="color-picker-item">
+                <input type="color" data-color-key="surface" />
+                <span>Paneles y barra</span>
+              </label>
+              <label class="color-picker-item">
+                <input type="color" data-color-key="elevated" />
+                <span>Tarjetas y controles</span>
+              </label>
+              <label class="color-picker-item">
+                <input type="color" data-color-key="border" />
+                <span>Bordes</span>
+              </label>
+              <label class="color-picker-item">
+                <input type="color" data-color-key="text" />
+                <span>Texto principal</span>
+              </label>
+              <label class="color-picker-item">
+                <input type="color" data-color-key="muted" />
+                <span>Texto secundario</span>
+              </label>
+              <label class="color-picker-item">
+                <input type="color" data-color-key="accent" />
+                <span>Color de acento</span>
+              </label>
+              <label class="color-picker-item">
+                <input type="color" data-color-key="reader_bg" />
+                <span>Fondo del lector</span>
+              </label>
+              <label class="color-picker-item">
+                <input type="color" data-color-key="reader_bar_bg" />
+                <span>Barra del lector</span>
+              </label>
+            </div>
           </div>
 
           <!-- 3. Installed Sources List -->
@@ -224,6 +328,14 @@
                 <input type="checkbox" id="pref-show-external" />
                 <span>Mostrar capítulos externos de MangaDex (etiqueta Externo ↗)</span>
               </label>
+              <label class="pref-toggle-row">
+                <input type="checkbox" id="pref-show-mascot" checked />
+                <span>Mostrar a Shiori (stickers chibi en carga y estados vacíos)</span>
+              </label>
+              <label class="pref-toggle-row">
+                <input type="checkbox" id="pref-show-sidebar-shiori" checked />
+                <span>Mostrar a Shiori en la barra lateral</span>
+              </label>
             </div>
           </div>
 
@@ -239,6 +351,35 @@
               <span id="update-status" class="update-status">Las actualizaciones firmadas se verifican contra GitHub Releases.</span>
             </div>
             <div id="update-notes" class="update-notes" hidden></div>
+          </div>
+
+          <!-- 6. Brand & Mascot Showcase -->
+          <div class="panel panel-wide about-mascot-panel">
+            <div class="about-mascot-grid">
+              <div class="about-mascot-art">
+                <img src="assets/shiori-mascot.jpg" alt="Shiori — La Guardiana Bermellón" loading="lazy" />
+              </div>
+              <div class="about-mascot-body">
+                <img class="about-wordmark" src="assets/wordmark-banner.jpg" alt="Yomiori — Shiori Yomu" loading="lazy" />
+                <p class="muted about-mascot-desc">
+                  <strong>Shiori — La Guardiana Bermellón</strong> te acompaña mientras exploras, organizas y lees tus mangas, manhwas y novelas sin anuncios ni distracciones.
+                </p>
+                <div class="chibi-strip" aria-label="Stickers de Shiori">
+                  <img src="assets/chibi-loading.png" alt="Cargando" title="Cargando" loading="lazy" />
+                  <img src="assets/chibi-empty-library.png" alt="Biblioteca" title="Biblioteca" loading="lazy" />
+                  <img src="assets/chibi-empty-history.png" alt="Historial" title="Historial" loading="lazy" />
+                  <img src="assets/chibi-no-results.png" alt="Sin resultados" title="Sin resultados" loading="lazy" />
+                  <img src="assets/chibi-ready.png" alt="¡Listo!" title="¡Listo!" loading="lazy" />
+                </div>
+                <div class="support-box">
+                  <div>
+                    <strong>¿Te gusta Yomiori?</strong>
+                    <div class="muted small-note">Puedes apoyar el desarrollo invitándome un café en Ko-fi.</div>
+                  </div>
+                  <button type="button" class="btn-kofi" id="btn-kofi-about">☕ Apoyar en Ko-fi</button>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -290,6 +431,13 @@
       </div>
 
       <div class="reader-bar-right">
+        <select id="reader-bg-select" class="select-input select-sm" title="Fondo del lector" aria-label="Fondo del lector">
+          <option value="auto">Fondo: Auto</option>
+          <option value="dark">Fondo: Oscuro</option>
+          <option value="light">Fondo: Claro</option>
+          <option value="sepia">Fondo: Sepia</option>
+        </select>
+        <button id="btn-reader-download" class="btn-ghost btn-sm" title="Guardar capítulo para leer offline">⬇ Offline</button>
         <button id="btn-prev-chapter" class="btn-ghost btn-sm">← Anterior</button>
         <button id="btn-next-chapter" class="btn-primary btn-sm">Siguiente →</button>
       </div>
