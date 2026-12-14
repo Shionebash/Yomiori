@@ -72,6 +72,8 @@ Yomiori incluye `tauri-plugin-updater` configurado con firma criptográfica Ed25
 
 ## Documentación del proyecto
 
+- [Modo Cine de manga y manhwa](docs/MODO_CINE.md) incluye el flujo, las funciones de los scripts, el formato de la secuencia y las pruebas de regresión.
+- [Diagnóstico de viñetas](docs/MANGA_CINE.md) explica cómo revisar los recortes, interpretar el mapa y regenerar un capítulo.
 - [Arquitectura del sistema](docs/ARCHITECTURE.md): visión general, diagrama de flujo IPC/HTTP, seguridad del proxy y ciclo de persistencia.
 - [Referencia completa de funciones](docs/FUNCTION_REFERENCE.md): especificación detallada de **cada módulo, comando Tauri y función** en Rust y JavaScript.
 - [Guía de fuentes personalizadas](docs/CUSTOM_SOURCES.md): esquema de `CustomSourceScript` (HTML, Feeds y JSON API) y ejemplos listos para usar.

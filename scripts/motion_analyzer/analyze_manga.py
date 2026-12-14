@@ -20,6 +20,7 @@ from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
+import manga_geometry as geometry
 from PIL import Image
 
 IMAGE_EXTS = {".webp", ".jpg", ".jpeg", ".png"}
@@ -33,6 +34,7 @@ class BubbleBox:
     h: int
     text_density: float
     mask: np.ndarray  # uint8 (h, w) 0..255
+    glyph_count: int = 0
 
 
 @dataclass
@@ -44,6 +46,8 @@ class MangaPanel:
     mask: np.ndarray  # uint8 (h, w) 0..255 polygon/region mask
     image_rgb: np.ndarray  # (h, w, 3) RGB crop from page
     bubbles: List[BubbleBox] = field(default_factory=list)
+    focus: Optional[Tuple[int, int, int, int]] = None
+    method: str = "page"
 
 
 @dataclass
@@ -178,156 +182,6 @@ def _ink_binary_mask(gray: np.ndarray, is_dark: bool) -> np.ndarray:
     if is_dark:
         return gray >= 65
     return gray <= 185
-
-
-def _has_flanking_border(
-    ink_fracs: np.ndarray, start_i: int, end_i: int, min_line_frac: float = 0.42
-) -> bool:
-    """Check if a gutter band [start_i, end_i) has a strong panel border line right next to it."""
-    n = len(ink_fracs)
-    lo_a = max(0, start_i - 8)
-    hi_b = min(n, end_i + 8)
-    before = float(np.max(ink_fracs[lo_a:start_i])) if start_i > lo_a else 0.0
-    after = float(np.max(ink_fracs[end_i:hi_b])) if hi_b > end_i else 0.0
-    return before >= min_line_frac or after >= min_line_frac
-
-
-def _find_true_gutter_split(
-    gmask: np.ndarray,
-    ink_mask: np.ndarray,
-    axis: int,
-    margin_min: int,
-    min_pure_run: int,
-) -> Optional[Tuple[int, float]]:
-    """
-    Find the strongest TRUE gutter split along `axis` (0 = horizontal row split, 1 = vertical col split).
-    Returns (split_index, score) where split_index is the midpoint of the gutter so NO pixels are lost.
-    Never cuts through white artwork inside a panel: requires either ~98.5%+ pure gutter with near-zero ink,
-    or >=88% gutter directly flanked by a strong black panel border line.
-    """
-    reduce_axis = 1 if axis == 0 else 0
-    g_fracs = gmask.mean(axis=reduce_axis)
-    ink_fracs = ink_mask.mean(axis=reduce_axis)
-    n = len(g_fracs)
-    if n <= margin_min * 2:
-        return None
-
-    # Strictly pure gutter rows/cols (zero/near-zero ink crossing the entire span)
-    pure = (g_fracs >= 0.985) & (ink_fracs <= 0.012)
-    # Slightly relaxed gutter rows/cols ONLY valid when flanked by a real panel frame line
-    relaxed = (g_fracs >= 0.88) & (ink_fracs <= 0.07)
-
-    def scan_runs(cond: np.ndarray, min_run: int, require_border: bool) -> Optional[Tuple[int, float]]:
-        padded = np.pad(cond.astype(np.int8), (1, 1), constant_values=0)
-        diff = np.diff(padded)
-        starts = np.flatnonzero(diff == 1)
-        ends = np.flatnonzero(diff == -1)
-        best = None
-        for s, e in zip(starts, ends):
-            s_i, e_i = int(s), int(e)
-            if s_i < margin_min or (n - e_i) < margin_min:
-                continue
-            run_len = e_i - s_i
-            if run_len < min_run:
-                continue
-            has_border = _has_flanking_border(ink_fracs, s_i, e_i)
-            if require_border and not has_border:
-                continue
-            mid = (s_i + e_i) // 2
-            # Score prefers clean, wider gutters flanked by real panel borders
-            border_bonus = 2.0 if has_border else 1.0
-            score = float(run_len) * float(np.mean(g_fracs[s_i:e_i])) * border_bonus
-            if best is None or score > best[1]:
-                best = (mid, score)
-        return best
-
-    # For vertical splits (axis == 1), ALWAYS require a real flanking vertical panel border
-    # so empty white space between a character and a speech bubble inside a panel is never split.
-    require_v_border = axis == 1
-    best_pure = scan_runs(pure, min_pure_run, require_border=require_v_border)
-    if best_pure is not None:
-        return best_pure
-    # Allow thinner (even 2px) or slightly bubble-overlapped gutters ONLY if directly flanked by a panel border
-    best_bordered = scan_runs(relaxed, 2, require_border=True)
-    if best_bordered is not None:
-        return best_bordered
-
-    # Shared full-span panel divider line (0px gutter between two touching framed panels)
-    if axis == 0:
-        solid_line = ink_fracs >= 0.82
-        padded = np.pad(solid_line.astype(np.int8), (1, 1), constant_values=0)
-        diff = np.diff(padded)
-        starts = np.flatnonzero(diff == 1)
-        ends = np.flatnonzero(diff == -1)
-        best_div = None
-        for s, e in zip(starts, ends):
-            s_i, e_i = int(s), int(e)
-            run_len = e_i - s_i
-            if run_len < 1 or run_len > 10:
-                continue
-            if s_i < margin_min or (n - e_i) < margin_min:
-                continue
-            # Ensure both sides are not just solid black fills
-            above_ink = float(np.mean(ink_fracs[max(0, s_i - 12) : s_i])) if s_i > 0 else 1.0
-            below_ink = float(np.mean(ink_fracs[e_i : min(n, e_i + 12)])) if e_i < n else 1.0
-            if above_ink > 0.70 or below_ink > 0.70:
-                continue
-            mid = (s_i + e_i) // 2
-            score = float(np.mean(ink_fracs[s_i:e_i])) * 4.0
-            if best_div is None or score > best_div[1]:
-                best_div = (mid, score)
-        return best_div
-    return None
-
-
-def _xy_cut_lossless(
-    gray: np.ndarray,
-    is_dark: bool,
-    box: Tuple[int, int, int, int],
-    page_w: int,
-    page_h: int,
-    depth: int = 0,
-) -> List[Tuple[int, int, int, int]]:
-    """
-    Recursively partition a page region along TRUE full-span gutters.
-    Splits at the exact gutter midpoint so 100% of page pixels are preserved (never drops slices).
-    """
-    x0, y0, x1, y1 = box
-    bw, bh = x1 - x0, y1 - y0
-    min_w = max(60, int(page_w * 0.16))
-    min_h = max(60, int(page_h * 0.11))
-    if depth >= 5 or (bw < min_w * 2 and bh < min_h * 2):
-        return [box]
-
-    roi = gray[y0:y1, x0:x1]
-    gmask = (_gutter_binary_mask(roi, is_dark) > 0).astype(np.float32)
-    ink_mask = _ink_binary_mask(roi, is_dark).astype(np.float32)
-
-    min_gutter_run = max(5, int(min(page_w, page_h) * 0.006))
-    h_split = _find_true_gutter_split(gmask, ink_mask, axis=0, margin_min=min_h, min_pure_run=min_gutter_run)
-    v_split = _find_true_gutter_split(gmask, ink_mask, axis=1, margin_min=min_w, min_pure_run=min_gutter_run)
-
-    if h_split is None and v_split is None:
-        return [box]
-
-    # Prefer horizontal cuts first (matches manga row structure) unless vertical is clearly stronger
-    choose_h = h_split is not None and (v_split is None or h_split[1] >= v_split[1] * 0.70)
-
-    if choose_h:
-        mid = h_split[0]  # type: ignore[index]
-        top_box = (x0, y0, x1, y0 + mid)
-        bot_box = (x0, y0 + mid, x1, y1)
-        return _xy_cut_lossless(gray, is_dark, top_box, page_w, page_h, depth + 1) + _xy_cut_lossless(
-            gray, is_dark, bot_box, page_w, page_h, depth + 1
-        )
-    else:
-        mid = v_split[0]  # type: ignore[index]
-        right_box = (x0 + mid, y0, x1, y1)
-        left_box = (x0, y0, x0 + mid, y1)
-        # RTL: right box first
-        return _xy_cut_lossless(gray, is_dark, right_box, page_w, page_h, depth + 1) + _xy_cut_lossless(
-            gray, is_dark, left_box, page_w, page_h, depth + 1
-        )
 
 
 def _trim_outer_page_margins(gray: np.ndarray, is_dark: bool) -> Tuple[int, int, int, int]:
@@ -569,61 +423,101 @@ def sort_manga_panels_rtl(panels: List[MangaPanel], page_h: int) -> List[MangaPa
     return _recurse(items)
 
 
+def _materialize(page, labels, methods, protected):
+    """Assign each protected shape atomically, then verify the final masks."""
+    h, w = labels.shape
+    for x, y, shape in protected:
+        bh, bw = shape.shape
+        roi = labels[y:y+bh, x:x+bw]
+        active = shape > 0
+        votes = np.bincount(roi[active])
+        if len(votes) > 1:
+            roi[active] = 1 + votes[1:].argmax()
+
+    panels = []
+    coverage = np.zeros_like(labels, dtype=np.uint8)
+    for idx, method in enumerate(methods, 1):
+        mask = (labels == idx).astype(np.uint8) * 255
+        x, y, pw, ph = cv2.boundingRect(mask)
+        count = cv2.countNonZero(mask)
+        if min(pw, ph) < 24 or count < max(500, h*w*.002) or count < .14*pw*ph:
+            return None
+        crop = mask[y:y+ph, x:x+pw]
+        rgb = page[y:y+ph, x:x+pw]
+        if rgb[crop > 0].std() < 5:
+            return None
+        coverage[y:y+ph, x:x+pw] += (crop > 0)
+        # Ignore only empty gutter padding for the camera. Keep all pixels in the layer.
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        visible = cv2.Canny(gray, 50, 140) & crop
+        fx, fy, fw, fh = cv2.boundingRect(visible)
+        if fw < pw*.50 or fh < ph*.50:
+            fx, fy, fw, fh = 0, 0, pw, ph
+        pad = max(3, int(min(pw, ph)*.025))
+        left, top = max(0, fx-pad), max(0, fy-pad)
+        focus = (x+left, y+top, min(pw, fx+fw+pad)-left, min(ph, fy+fh+pad)-top)
+        panels.append(MangaPanel(x, y, pw, ph, crop.copy(), rgb.copy(), focus=focus, method=method))
+    if not panels or np.any(coverage != (labels > 0)):
+        return None
+    for x, y, shape in protected:
+        bh, bw = shape.shape
+        owners = labels[y:y+bh, x:x+bw][shape > 0]
+        if owners.size and (owners.min() == 0 or owners.min() != owners.max()):
+            return None
+    return sort_manga_panels_rtl(panels, h)
+
+
 def detect_manga_panels(page_rgb: np.ndarray, is_dark: bool) -> List[MangaPanel]:
-    """
-    Lossless 2-stage 2D manga panel detector:
-    1. Recursively partition the active page along TRUE full-span gutters at their midpoint
-       (never cuts through white space inside open/borderless artwork and never drops pixels).
-    2. Inside each partitioned block, check for diagonal/irregular framed panels via
-       border flood-fill + Voronoi pixel ownership (only accepted if >= 78% of block ink
-       is covered, guaranteeing zero lost artwork).
-    """
-    ph, pw, _ = page_rgb.shape
+    ph, pw = page_rgb.shape[:2]
     gray = cv2.cvtColor(page_rgb, cv2.COLOR_RGB2GRAY)
+    whole = MangaPanel(0, 0, pw, ph, np.full_like(gray, 255), page_rgb)
+    # Detect before cutting: a bubble can bridge two otherwise separate frames.
+    protected = list(geometry.enclosed_text(gray))
+    protected.extend(geometry.text_regions(gray))
+    protected.extend((b.x, b.y, b.mask) for b in detect_manga_bubbles(whole))
+    guard = np.zeros_like(gray, dtype=bool)
+    for x, y, shape in protected:
+        h, w = shape.shape
+        guard[y:y+h, x:x+w] |= shape > 0
 
-    active_box = _trim_outer_page_margins(gray, is_dark)
-    stage1_boxes = _xy_cut_lossless(gray, is_dark, active_box, pw, ph)
-
-    detected: List[MangaPanel] = []
-    for box in stage1_boxes:
-        bx0, by0, bx1, by1 = box
-        bw, bh = bx1 - bx0, by1 - by0
-        if bw < 20 or bh < 20:
+    active = _trim_outer_page_margins(gray, is_dark)
+    x0, y0, x1, y1 = active
+    # Include protected pixels even when the outer margin is nearly blank.
+    if guard.any():
+        gx, gy, gw, gh = cv2.boundingRect(guard.astype(np.uint8))
+        active = min(x0, gx), min(y0, gy), max(x1, gx+gw), max(y1, gy+gh)
+    boxes = geometry.partition(gray, guard, active, is_dark)
+    for refine in (True, False):
+        labels = np.zeros_like(gray, dtype=np.int32)
+        methods = []
+        for box in boxes:
+            x, y, r, b = box
+            roi = labels[y:b, x:r]
+            if refine:
+                diagonal = geometry.diagonal(gray[y:b, x:r], guard[y:b, x:r])
+                if diagonal is not None:
+                    roi[:] = len(methods) + 1 + diagonal.astype(np.int32)
+                    methods.extend(["diagonal", "diagonal"])
+                    continue
+                contours = _try_diagonal_contour_split(page_rgb, gray, is_dark, box, pw, ph)
+                if contours:
+                    for panel in contours:
+                        methods.append("contour")
+                        dest = labels[panel.y:panel.y+panel.h, panel.x:panel.x+panel.w]
+                        dest[panel.mask > 0] = len(methods)
+                    continue
+            methods.append("axis" if len(boxes) > 1 else "page")
+            roi[:] = len(methods)
+        x, y, r, b = active
+        if (labels[y:b, x:r] == 0).any():
             continue
-
-        # Try Stage 2 diagonal/irregular contour split inside this lossless block
-        diag_panels = _try_diagonal_contour_split(page_rgb, gray, is_dark, box, pw, ph)
-        if diag_panels:
-            detected.extend(diag_panels)
-        else:
-            crop = page_rgb[by0:by1, bx0:bx1]
-            if float(crop.std()) < 8.0:
-                continue
-            detected.append(
-                MangaPanel(
-                    x=bx0,
-                    y=by0,
-                    w=bw,
-                    h=bh,
-                    mask=np.full((bh, bw), 255, dtype=np.uint8),
-                    image_rgb=crop.copy(),
-                )
-            )
-
-    # Safety fallback: never lose a page
-    if not detected:
-        detected.append(
-            MangaPanel(
-                x=0,
-                y=0,
-                w=pw,
-                h=ph,
-                mask=np.full((ph, pw), 255, dtype=np.uint8),
-                image_rgb=page_rgb.copy(),
-            )
-        )
-
-    return sort_manga_panels_rtl(detected, ph)
+        panels = _materialize(page_rgb, labels, methods, protected)
+        if panels:
+            return panels
+        if not refine or all(m in ("axis", "page") for m in methods):
+            break
+    whole.method = "fallback"
+    return [whole]
 
 
 def detect_manga_bubbles(panel: MangaPanel) -> List[BubbleBox]:
@@ -745,10 +639,170 @@ def detect_manga_bubbles(panel: MangaPanel) -> List[BubbleBox]:
                 h=bh_b,
                 text_density=round(text_density, 4),
                 mask=padded_mask,
+                glyph_count=glyph_count,
             )
         )
 
-    return sort_manga_bubbles_rtl(candidates)
+    # Second pass: enclosed dark/inverted speech bubbles (bright text on dark fill)
+    dark_fill = ((gray <= 38) & (sat <= 24) & inside_panel).astype(np.uint8) * 255
+    padded_dark = cv2.copyMakeBorder(dark_fill, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=255)
+    ff_dark = np.zeros((ph + 4, pw + 4), dtype=np.uint8)
+    cv2.floodFill(padded_dark, ff_dark, (0, 0), 128)
+    dark_interior = (padded_dark[1:-1, 1:-1] == 255).astype(np.uint8) * 255
+    dark_interior = cv2.morphologyEx(dark_interior, cv2.MORPH_CLOSE, k_close)
+    dark_interior = cv2.morphologyEx(dark_interior, cv2.MORPH_OPEN, k_open)
+
+    dark_contours, _ = cv2.findContours(dark_interior, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for cnt in dark_contours:
+        area = cv2.contourArea(cnt)
+        if area < min_area or area > max_area:
+            continue
+        x, y, w, h = cv2.boundingRect(cnt)
+        if w < 36 or h < 34:
+            continue
+        aspect = w / float(h)
+        if aspect < 0.18 or aspect > 4.2:
+            continue
+        hull = cv2.convexHull(cnt)
+        hull_area = cv2.contourArea(hull)
+        solidity = area / hull_area if hull_area > 0 else 0.0
+        if solidity < 0.62:
+            continue
+
+        local_mask = np.zeros((h, w), dtype=np.uint8)
+        shifted = cnt - np.array([[[x, y]]])
+        cv2.drawContours(local_mask, [shifted], -1, 255, thickness=cv2.FILLED)
+        k_erode = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        inner_bool = cv2.erode(local_mask, k_erode) > 0
+        inner_pixels = int(np.count_nonzero(inner_bool))
+        if inner_pixels < 320:
+            continue
+
+        roi_gray = gray[y : y + h, x : x + w]
+        roi_sat = sat[y : y + h, x : x + w]
+        roi_rgb = rgb[y : y + h, x : x + w]
+
+        light_bool = (roi_gray >= 175) & inner_bool
+        bg_dark_bool = (roi_gray < 175) & inner_bool
+        bg_dark_count = int(np.count_nonzero(bg_dark_bool))
+        if bg_dark_count < 220:
+            continue
+
+        pure_dark_count = int(
+            np.count_nonzero((roi_gray <= 48) & (roi_sat <= 28) & bg_dark_bool)
+        )
+        if (pure_dark_count / float(bg_dark_count)) < 0.78:
+            continue
+        if float(roi_rgb[bg_dark_bool].std()) > 18.0:
+            continue
+
+        light_in_inner = int(np.count_nonzero(light_bool))
+        text_density = light_in_inner / float(inner_pixels)
+        if text_density < 0.015 or text_density > 0.45:
+            continue
+
+        num_labels, _, stats, _ = cv2.connectedComponentsWithStats(light_bool.astype(np.uint8), connectivity=8)
+        glyph_count = sum(
+            1 for lbl in range(1, num_labels) if 5 <= stats[lbl, cv2.CC_STAT_AREA] <= 3200
+        )
+        if glyph_count < 2:
+            continue
+
+        pad = 5
+        px0 = max(0, x - pad)
+        py0 = max(0, y - pad)
+        px1 = min(pw, x + w + pad)
+        py1 = min(ph, y + h + pad)
+        bw_b, bh_b = px1 - px0, py1 - py0
+
+        if any(
+            max(0, min(px1, c.x + c.w) - max(px0, c.x))
+            * max(0, min(py1, c.y + c.h) - max(py0, c.y))
+            / float(max(1, min(bw_b * bh_b, c.w * c.h)))
+            >= 0.35
+            for c in candidates
+        ):
+            continue
+
+        padded_mask = np.zeros((bh_b, bw_b), dtype=np.uint8)
+        shifted_p = cnt - np.array([[[px0, py0]]])
+        cv2.drawContours(padded_mask, [shifted_p], -1, 255, thickness=cv2.FILLED)
+        k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        padded_mask = cv2.dilate(padded_mask, k_dil)
+
+        candidates.append(
+            BubbleBox(
+                x=px0,
+                y=py0,
+                w=bw_b,
+                h=bh_b,
+                text_density=round(text_density, 4),
+                mask=padded_mask,
+                glyph_count=glyph_count,
+            )
+        )
+
+    # A crop can include pixels from the adjacent diagonal panel. Never reveal
+    # those pixels as part of the current balloon or inpaint across its boundary.
+    valid = []
+    for bubble in candidates:
+        x, y, w, h = bubble.x, bubble.y, bubble.w, bubble.h
+        clipped = cv2.bitwise_and(bubble.mask, panel.mask[y:y+h, x:x+w])
+        # Large blank faces and clothing can pass the density check. Preserve the
+        # artwork intact if the candidate lacks a line of similarly sized glyphs.
+        if bubble.glyph_count >= 8 and w*h > .07*panel_area:
+            patch = gray[y:y+h, x:x+w]
+            inverted = np.median(patch[clipped > 0]) < 128 if clipped.any() else False
+            if not geometry.aligned_letters(patch, clipped, inverted):
+                continue
+        if cv2.countNonZero(clipped) >= .97 * cv2.countNonZero(bubble.mask):
+            bubble.mask = clipped
+            valid.append(bubble)
+    return sort_manga_bubbles_rtl(valid)
+
+
+def estimate_residual_text_bonus_ms(panel: MangaPanel) -> int:
+    """
+    Estimate extra reading hold for text not captured as enclosed bubbles
+    (borderless dialogue, narration boxes, floating text) without modifying artwork.
+    """
+    rgb = panel.image_rgb
+    ph, pw, _ = rgb.shape
+    if ph * pw < 8000:
+        return 0
+
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    active = (panel.mask > 127).copy()
+    for b in panel.bubbles:
+        active[b.y : b.y + b.h, b.x : b.x + b.w] = False
+
+    if int(np.count_nonzero(active)) < 1000:
+        return 0
+
+    binary = cv2.adaptiveThreshold(
+        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 15, 12
+    )
+    binary[~active] = 0
+
+    num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    cell_counts: dict[Tuple[int, int], int] = {}
+    for lbl in range(1, num_labels):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        w = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        h = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        if area < 6 or area > 450 or w < 2 or w > 36 or h < 5 or h > 42:
+            continue
+        aspect = w / float(h)
+        fill = area / float(w * h)
+        if aspect < 0.15 or aspect > 4.0 or fill < 0.15 or fill > 0.85:
+            continue
+        cx, cy = int(centroids[lbl][0]) // 48, int(centroids[lbl][1]) // 48
+        cell_counts[(cx, cy)] = cell_counts.get((cx, cy), 0) + 1
+
+    clustered_glyphs = sum(c for c in cell_counts.values() if c >= 4)
+    if clustered_glyphs < 10:
+        return 0
+    return int(min(2600, (clustered_glyphs - 8) * 32))
 
 
 def sort_manga_bubbles_rtl(bubbles: List[BubbleBox]) -> List[BubbleBox]:
@@ -824,10 +878,11 @@ def sort_manga_bubbles_rtl(bubbles: List[BubbleBox]) -> List[BubbleBox]:
 
 def compute_panel_focus(panel: MangaPanel, page_w: int, page_h: int) -> Tuple[float, float, float]:
     """Compute normalized camera focus (cx, cy, scale) so the active panel reads comfortably."""
-    cx = (panel.x + panel.w * 0.5) / float(page_w)
-    cy = (panel.y + panel.h * 0.5) / float(page_h)
-    ratio_w = panel.w / float(page_w)
-    ratio_h = panel.h / float(page_h)
+    x, y, w, h = panel.focus or (panel.x, panel.y, panel.w, panel.h)
+    cx = (x + w * 0.5) / float(page_w)
+    cy = (y + h * 0.5) / float(page_h)
+    ratio_w = w / float(page_w)
+    ratio_h = h / float(page_h)
 
     # If panel is nearly the entire page, stay near 1.0x
     if ratio_w >= 0.85 and ratio_h >= 0.85:
@@ -837,6 +892,31 @@ def compute_panel_focus(panel: MangaPanel, page_w: int, page_h: int) -> Tuple[fl
     scale_h = 0.78 / max(0.15, ratio_h)
     scale = float(np.clip(min(scale_w, scale_h), 1.12, 1.85))
     return round(cx, 4), round(cy, 4), round(scale, 3)
+
+
+def render_diagnostic(page: MangaPage) -> np.ndarray:
+    """Show actual mask borders in reading order, focus in cyan, balloons in yellow."""
+    image = page.image_rgb.copy()
+    palette = [(0, 202, 105), (240, 78, 104), (154, 93, 255), (255, 134, 32)]
+    for number, panel in enumerate(page.panels, 1):
+        color = palette[(number-1) % len(palette)]
+        contours, _ = cv2.findContours(panel.mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(image, contours, -1, color, 5, offset=(panel.x, panel.y))
+        if panel.focus:
+            x, y, w, h = panel.focus
+            cv2.rectangle(image, (x, y), (x+w-1, y+h-1), (0, 191, 255), 1)
+        for bubble in panel.bubbles:
+            contours, _ = cv2.findContours(bubble.mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(image, contours, -1, (255, 211, 0), 3,
+                             offset=(panel.x+bubble.x, panel.y+bubble.y))
+        # Locate the label inside the polygon, even for triangular panels.
+        dist = cv2.distanceTransform(np.pad(panel.mask, 1), cv2.DIST_L2, 3)
+        _, _, _, (cx, cy) = cv2.minMaxLoc(dist)
+        pos = (panel.x+cx-1, panel.y+cy-1)
+        cv2.circle(image, pos, 20, color, -1)
+        cv2.putText(image, str(number), (pos[0]-9*len(str(number)), pos[1]+9),
+                    cv2.FONT_HERSHEY_SIMPLEX, .86, (12, 12, 18), 3, cv2.LINE_AA)
+    return image
 
 
 def build_manga_timeline(
@@ -906,9 +986,8 @@ def build_manga_timeline(
                 inpainted = cv2.inpaint(plate_bgr, b_mask, inpaintRadius=4, flags=cv2.INPAINT_TELEA)
                 plate_rgb = cv2.cvtColor(inpainted, cv2.COLOR_BGR2RGB)
 
-            # Softly feather polygon alpha edges for clean diagonal seams
-            alpha = cv2.GaussianBlur(panel.mask, (3, 3), 0)
-            panel_rgba = np.dstack([plate_rgb, alpha])
+            # Complementary opaque masks avoid translucent seams in the final page.
+            panel_rgba = np.dstack([plate_rgb, panel.mask])
             save_webp_rgba(panel_rgba, motion_dir / p_filename)
 
             cx, cy, scale = compute_panel_focus(panel, pw, ph)
@@ -935,6 +1014,8 @@ def build_manga_timeline(
                     "y": panel.y,
                     "w": panel.w,
                     "h": panel.h,
+                    "focusBounds": list(panel.focus or (panel.x, panel.y, panel.w, panel.h)),
+                    "detection": panel.method,
                 }
             )
             beats_rel_ms.append(local_cursor + panel_anim_ms + 40)
@@ -945,11 +1026,13 @@ def build_manga_timeline(
                     total_bubbles_count += 1
                     b_filename = f"{pg_id}_p{p_idx:02d}_b{b_idx:02d}.webp"
                     b_crop = panel.image_rgb[b.y : b.y + b.h, b.x : b.x + b.w]
-                    b_alpha = cv2.GaussianBlur(b.mask, (5, 5), 0)
+                    b_alpha = cv2.bitwise_and(cv2.GaussianBlur(b.mask, (5, 5), 0),
+                                              panel.mask[b.y:b.y+b.h, b.x:b.x+b.w])
                     save_webp_rgba(np.dstack([b_crop, b_alpha]), motion_dir / b_filename)
 
-                    text_score = (b.w * b.h * b.text_density) / 13000.0
-                    read_ms = int(max(1000, min(2600, 900 + text_score * 850)))
+                    glyph_ms = b.glyph_count * 42
+                    area_ms = ((b.w * b.h * b.text_density) / 13000.0) * 750.0
+                    read_ms = int(max(1350, min(4800, 1050 + max(glyph_ms, area_ms))))
                     layers.append(
                         {
                             "role": "bubble",
@@ -961,15 +1044,17 @@ def build_manga_timeline(
                             "y": panel.y + b.y,
                             "w": b.w,
                             "h": b.h,
+                            "glyphCount": b.glyph_count,
                         }
                     )
                     beats_rel_ms.append(b_cursor + 300)
                     b_cursor += read_ms
-                local_cursor = b_cursor + 260
+                local_cursor = b_cursor + 650
             else:
-                # Visual hold scaled gently by panel area fraction
+                # Visual hold scaled gently by panel area fraction + residual undetected text
                 area_frac = (panel.w * panel.h) / float(pw * ph)
-                hold_ms = int(max(1350, min(2500, 1250 + area_frac * 1400)))
+                residual_bonus = estimate_residual_text_bonus_ms(panel)
+                hold_ms = int(max(1600, min(4200, 1450 + area_frac * 1500 + residual_bonus)))
                 local_cursor += hold_ms
 
         # Final zoom-out to full assembled page when page has >= 2 panels
@@ -984,15 +1069,18 @@ def build_manga_timeline(
                 }
             )
             beats_rel_ms.append(local_cursor + 560)
-            local_cursor += 1100
+            local_cursor += 1750
         else:
-            local_cursor += 450
+            local_cursor += 1100
 
-        page_duration_ms = max(1800, local_cursor)
+        page_duration_ms = max(3200, local_cursor)
         start_ms = cursor_ms
         end_ms = cursor_ms + page_duration_ms
         cursor_ms = end_ms
 
+        diagnostic = render_diagnostic(page)
+        diagnostic_file = f"{pg_id}_diagnostic.webp"
+        save_webp_rgb(diagnostic, motion_dir / diagnostic_file, quality=80)
         timeline_pages.append(
             {
                 "id": pg_id,
@@ -1003,6 +1091,7 @@ def build_manga_timeline(
                 "width": pw,
                 "height": ph,
                 "panelSectionCount": len(page.panels),
+                "diagnosticSrc": f"motion/{diagnostic_file}",
                 "camera": {
                     "type": "focus-keyframes",
                     "keyframes": keyframes,
@@ -1013,39 +1102,7 @@ def build_manga_timeline(
         )
 
         if debug:
-            dbg = cv2.cvtColor(page.image_rgb.copy(), cv2.COLOR_RGB2BGR)
-            for p_idx, panel in enumerate(page.panels, start=1):
-                cv2.rectangle(
-                    dbg,
-                    (panel.x, panel.y),
-                    (panel.x + panel.w, panel.y + panel.h),
-                    (60, 220, 100),
-                    3,
-                )
-                cv2.putText(
-                    dbg,
-                    f"#{p_idx}",
-                    (panel.x + 10, min(ph - 12, panel.y + 34)),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    1.0,
-                    (40, 200, 80),
-                    3,
-                    cv2.LINE_AA,
-                )
-                for b_idx, b in enumerate(panel.bubbles, start=1):
-                    bx, by = panel.x + b.x, panel.y + b.y
-                    cv2.rectangle(dbg, (bx, by), (bx + b.w, by + b.h), (255, 190, 40), 2)
-                    cv2.putText(
-                        dbg,
-                        f"B{b_idx}",
-                        (bx + 4, max(18, by + 18)),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.55,
-                        (255, 190, 40),
-                        2,
-                        cv2.LINE_AA,
-                    )
-            cv2.imwrite(str(debug_dir / f"{pg_id}_debug.jpg"), dbg, [cv2.IMWRITE_JPEG_QUALITY, 82])
+            Image.fromarray(diagnostic).save(debug_dir / f"{pg_id}_debug.jpg", quality=90)
 
     canvas_w = max((p.image_rgb.shape[1] for p in pages), default=960)
     timeline = {

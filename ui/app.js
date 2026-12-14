@@ -39,6 +39,8 @@ const appState = {
   ratingFilter: "all",
   activeLangs: ["es", "en"],
   batchDownloading: false,
+  availableUpdate: null,
+  installingUpdate: false,
   motionReady: new Set(),
   motionJobs: new Map(),
   seq: {
@@ -1449,12 +1451,15 @@ async function renderReaderContent() {
 
     stage.classList.add("is-motion-mode");
     const offlineBase = timeline.offlineBase || "";
+    // Reanalysis can replace the artwork under identical filenames. Keep the
+    // same URL for preload and display, but never reuse a previous session's crop.
+    const motionRevision = timeline.mode === "manga-page" ? `&revision=${Date.now()}` : "";
     document.getElementById("reader-page-counter").textContent = `1 / ${timeline.panels.length}`;
     destroyMotionPlayer();
     appState.reader.motionPlayer = new window.YomioriMotionPlayer({
       container: stage,
       timeline,
-      resolveImgUrl: (relSrc) => proxyImg(`offline://${offlineBase}/${relSrc}`, ""),
+      resolveImgUrl: (relSrc) => proxyImg(`offline://${offlineBase}/${relSrc}`, "") + motionRevision,
       onPanelChange: (panel) => {
         document.getElementById("reader-page-counter").textContent = `${panel.index} / ${timeline.panels.length}`;
       },
@@ -2296,6 +2301,108 @@ function bindEvents() {
   document.getElementById("btn-install-update")?.addEventListener("click", () => {
     installUpdate();
   });
+
+  document.getElementById("btn-update-card-install")?.addEventListener("click", () => {
+    installUpdate();
+  });
+
+  document.getElementById("btn-update-card-later")?.addEventListener("click", () => {
+    hideUpdateCard();
+  });
+
+  document.getElementById("btn-update-card-close")?.addEventListener("click", () => {
+    hideUpdateCard();
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !appState.installingUpdate) {
+      const card = document.getElementById("update-card");
+      if (card && !card.classList.contains("hidden")) {
+        hideUpdateCard();
+      }
+    }
+  });
+}
+
+function formatUpdateDate(rawDate) {
+  if (!rawDate) return "";
+  const isoMatch = String(rawDate).match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const parsed = isoMatch
+    ? new Date(Number(isoMatch[1]), Number(isoMatch[2]) - 1, Number(isoMatch[3]))
+    : new Date(rawDate);
+  if (Number.isNaN(parsed.getTime())) return "";
+  return parsed.toLocaleDateString("es", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+}
+
+function setUpdateCardProgress({ text = "", percent = null, indeterminate = false, error = false, visible = true } = {}) {
+  const wrap = document.getElementById("update-card-progress");
+  const fill = document.getElementById("update-card-progress-fill");
+  const textEl = document.getElementById("update-card-progress-text");
+  if (!wrap || !fill || !textEl) return;
+
+  wrap.hidden = !visible;
+  if (!visible) return;
+
+  fill.classList.toggle("is-indeterminate", Boolean(indeterminate));
+  if (!indeterminate && typeof percent === "number") {
+    fill.style.width = `${Math.max(0, Math.min(100, percent))}%`;
+  } else if (!indeterminate) {
+    fill.style.width = "0%";
+  }
+
+  textEl.textContent = text;
+  textEl.classList.toggle("is-error", Boolean(error));
+}
+
+function showUpdateCard(result) {
+  const card = document.getElementById("update-card");
+  if (!card || !result?.available) return;
+
+  const titleEl = document.getElementById("update-card-title");
+  const versionsEl = document.getElementById("update-card-versions");
+  const dateEl = document.getElementById("update-card-date");
+  const notesEl = document.getElementById("update-card-notes");
+  const installBtn = document.getElementById("btn-update-card-install");
+  const laterBtn = document.getElementById("btn-update-card-later");
+  const closeBtn = document.getElementById("btn-update-card-close");
+
+  if (titleEl) titleEl.textContent = `Yomiori v${result.version}`;
+  if (versionsEl) versionsEl.textContent = `v${result.current_version} → v${result.version}`;
+
+  if (dateEl) {
+    const formattedDate = formatUpdateDate(result.date);
+    dateEl.textContent = formattedDate;
+    dateEl.hidden = !formattedDate;
+  }
+
+  if (notesEl) {
+    const cleanNotes = result.notes && result.notes.trim()
+      ? result.notes.trim()
+      : "Hay una nueva versión lista para instalar con mejoras y correcciones.";
+    notesEl.textContent = cleanNotes;
+  }
+
+  if (!appState.installingUpdate) {
+    setUpdateCardProgress({ visible: false });
+    if (installBtn) {
+      installBtn.disabled = false;
+      installBtn.textContent = "Actualizar ahora";
+    }
+    if (laterBtn) laterBtn.disabled = false;
+    if (closeBtn) closeBtn.disabled = false;
+  }
+
+  card.classList.remove("hidden");
+}
+
+function hideUpdateCard() {
+  if (appState.installingUpdate) return;
+  const card = document.getElementById("update-card");
+  if (card) card.classList.add("hidden");
 }
 
 async function loadAppVersion() {
@@ -2324,6 +2431,7 @@ async function checkForUpdates({ silent = false } = {}) {
   try {
     const result = await invoke("check_for_updates");
     if (result.available) {
+      appState.availableUpdate = result;
       if (statusEl) {
         statusEl.textContent = `Nueva versión disponible: v${result.version} (actual: v${result.current_version}).`;
       }
@@ -2336,8 +2444,10 @@ async function checkForUpdates({ silent = false } = {}) {
           notesEl.hidden = true;
         }
       }
-      showToast(`Actualización disponible: v${result.version} (Ajustes → Actualizaciones)`);
+      showUpdateCard(result);
     } else {
+      appState.availableUpdate = null;
+      hideUpdateCard();
       if (installBtn) installBtn.hidden = true;
       if (notesEl) notesEl.hidden = true;
       if (!silent && statusEl) {
@@ -2349,27 +2459,50 @@ async function checkForUpdates({ silent = false } = {}) {
       statusEl.textContent = `No se pudo comprobar actualizaciones: ${err}`;
     }
   } finally {
-    if (checkBtn) checkBtn.disabled = false;
+    if (checkBtn && !appState.installingUpdate) checkBtn.disabled = false;
   }
 }
 
 async function installUpdate() {
-  if (!invoke) return;
+  if (!invoke || appState.installingUpdate) return;
+  appState.installingUpdate = true;
+
   const statusEl = document.getElementById("update-status");
   const checkBtn = document.getElementById("btn-check-update");
   const installBtn = document.getElementById("btn-install-update");
+  const cardInstallBtn = document.getElementById("btn-update-card-install");
+  const cardLaterBtn = document.getElementById("btn-update-card-later");
+  const cardCloseBtn = document.getElementById("btn-update-card-close");
 
   if (checkBtn) checkBtn.disabled = true;
   if (installBtn) installBtn.disabled = true;
-  if (statusEl) statusEl.textContent = "Descargando actualización firmada…";
+  if (cardInstallBtn) {
+    cardInstallBtn.disabled = true;
+    cardInstallBtn.textContent = "Actualizando…";
+  }
+  if (cardLaterBtn) cardLaterBtn.disabled = true;
+  if (cardCloseBtn) cardCloseBtn.disabled = true;
+
+  const startingMsg = "Descargando actualización firmada…";
+  if (statusEl) statusEl.textContent = startingMsg;
+  setUpdateCardProgress({ text: startingMsg, indeterminate: true, visible: true });
 
   try {
     await invoke("install_update");
   } catch (err) {
-    if (statusEl) statusEl.textContent = `Error instalando actualización: ${err}`;
+    appState.installingUpdate = false;
+    const errMsg = `Error instalando actualización: ${err}`;
+    if (statusEl) statusEl.textContent = errMsg;
+    setUpdateCardProgress({ text: errMsg, percent: 0, indeterminate: false, error: true, visible: true });
     showToast("No se pudo instalar la actualización.");
     if (checkBtn) checkBtn.disabled = false;
     if (installBtn) installBtn.disabled = false;
+    if (cardInstallBtn) {
+      cardInstallBtn.disabled = false;
+      cardInstallBtn.textContent = "Reintentar";
+    }
+    if (cardLaterBtn) cardLaterBtn.disabled = false;
+    if (cardCloseBtn) cardCloseBtn.disabled = false;
   }
 }
 
@@ -2418,17 +2551,23 @@ function bindUpdateProgress() {
   const listen = window.__TAURI__?.event?.listen;
   if (!listen) return;
   listen("update-progress", (event) => {
+    if (!event?.payload) return;
     const statusEl = document.getElementById("update-status");
-    if (!statusEl || !event?.payload) return;
     const { downloaded, total, finished } = event.payload;
     if (finished) {
-      statusEl.textContent = "Instalando actualización y reiniciando…";
+      const msg = "Instalando actualización y reiniciando…";
+      if (statusEl) statusEl.textContent = msg;
+      setUpdateCardProgress({ text: msg, percent: 100, indeterminate: false, visible: true });
     } else if (total && total > 0) {
       const pct = Math.min(100, Math.round((downloaded / total) * 100));
-      statusEl.textContent = `Descargando actualización… ${pct}%`;
+      const msg = `Descargando actualización… ${pct}%`;
+      if (statusEl) statusEl.textContent = msg;
+      setUpdateCardProgress({ text: msg, percent: pct, indeterminate: false, visible: true });
     } else {
       const mb = (downloaded / (1024 * 1024)).toFixed(1);
-      statusEl.textContent = `Descargando actualización… ${mb} MB`;
+      const msg = `Descargando actualización… ${mb} MB`;
+      if (statusEl) statusEl.textContent = msg;
+      setUpdateCardProgress({ text: msg, indeterminate: true, visible: true });
     }
   });
 }
@@ -2474,9 +2613,9 @@ async function init() {
   bindUpdateProgress();
   bindMotionProgress();
   await loadAppVersion();
+  setTimeout(() => checkForUpdates({ silent: true }), 600);
   await refreshState();
   await runSearch();
-  setTimeout(() => checkForUpdates({ silent: true }), 4000);
 }
 
 window.addEventListener("DOMContentLoaded", init);

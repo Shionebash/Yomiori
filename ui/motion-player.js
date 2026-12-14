@@ -1,11 +1,13 @@
 /**
  * Yomiori Motion Player (Cine Mode)
- * Deterministic millisecond-based timeline player for analyzed manhwa chapters.
+ * Millisecond-based timeline player for analyzed manhwa and manga chapters.
  * Renders panel camera motions and sequential speech-bubble pop-ins at 60fps
  * with a video-style bottom control bar (scrubber, panel markers, speed, step mode).
  */
 
 (function () {
+  const styleKey = "yomiori_motion_camera_style";
+  const paceKey = "yomiori_motion_reading_pace";
   function clamp(v, lo, hi) {
     return Math.max(lo, Math.min(hi, v));
   }
@@ -43,13 +45,22 @@
 
       this.panels = Array.isArray(timeline?.panels) ? timeline.panels : [];
       this.isMangaPage = timeline?.mode === "manga-page";
+      this.smart = true;
+      this.readingPace = "balanced";
+      try {
+        this.smart = window.localStorage.getItem(styleKey) !== "classic";
+        const savedPace = window.localStorage.getItem(paceKey);
+        if (savedPace === "balanced" || savedPace === "relaxed" || savedPace === "off") {
+          this.readingPace = savedPace;
+        }
+      } catch { /* Storage is optional. */ }
       this.totalDurationMs = Math.max(1, Number(timeline?.totalDurationMs) || 1);
       this.allBeats = this._collectBeats();
 
       this.currentTimeMs = 0;
       this.playing = false;
       this.playbackRate = 1.0;
-      this.stepMode = false;
+      this.pauseMode = "auto";
       this.activePanelIdx = -1;
       this.layerEls = [];
       this.preloadCache = new Set();
@@ -62,6 +73,14 @@
       this._buildDom();
       this._bindEvents();
       this.seekTo(0);
+    }
+
+    get stepMode() {
+      return this.pauseMode === "step";
+    }
+
+    set stepMode(value) {
+      this.pauseMode = value ? "step" : (this.pauseMode === "step" ? "auto" : this.pauseMode);
     }
 
     _collectBeats() {
@@ -89,10 +108,6 @@
 
       const viewport = document.createElement("div");
       viewport.className = "motion-viewport";
-
-      const camera = document.createElement("div");
-      camera.className = "motion-camera";
-      viewport.appendChild(camera);
 
       const badge = document.createElement("div");
       badge.className = "motion-overlay-badge hidden";
@@ -170,7 +185,22 @@
       panelCounter.className = "motion-panel-counter";
       panelCounter.textContent = `${this.isMangaPage ? "Pág" : "Panel"} 1 / ${this.panels.length}`;
 
-      const btnStepMode = this._makeBtn("Auto", "Alternar modo Auto / Paso a paso", "motion-pill");
+      const btnStepMode = this._makeBtn("Auto", "Alternar modo: Auto / Pausa pág. / Paso a paso", "motion-pill");
+
+      const paceSelect = document.createElement("select");
+      paceSelect.className = "select-input select-sm motion-pace-select";
+      paceSelect.setAttribute("aria-label", "Ritmo de lectura");
+      for (const [value, label] of [
+        ["balanced", "Freno en texto"],
+        ["relaxed", "Lectura pausada"],
+        ["off", "Ritmo fijo"],
+      ]) {
+        const opt = document.createElement("option");
+        opt.value = value;
+        opt.textContent = label;
+        paceSelect.appendChild(opt);
+      }
+      paceSelect.value = this.readingPace;
 
       const speedSelect = document.createElement("select");
       speedSelect.className = "select-input select-sm motion-speed-select";
@@ -183,7 +213,25 @@
         speedSelect.appendChild(opt);
       }
 
-      rightGroup.append(panelCounter, btnStepMode, speedSelect);
+      const cameraSelect = document.createElement("select");
+      cameraSelect.className = "select-input select-sm motion-camera-select";
+      cameraSelect.setAttribute("aria-label", "Estilo de cámara");
+      for (const [value, label] of [["smart", "Cámara inteligente"], ["classic", "Cámara clásica"]]) {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = label;
+        cameraSelect.appendChild(option);
+      }
+      cameraSelect.value = this.smart ? "smart" : "classic";
+      rightGroup.appendChild(panelCounter);
+      if (this.isMangaPage && this.panels.some(p => p.diagnosticSrc)) {
+        const button = this._makeBtn("Diagnóstico", "Mostrar viñetas numeradas, enfoque en celeste y globos en amarillo", "motion-pill");
+        button.setAttribute("aria-pressed", "false");
+        button.addEventListener("click", () => this._toggleDiagnostic(!this.diagnostic));
+        this.diagnosticButton = button;
+        rightGroup.appendChild(button);
+      }
+      rightGroup.append(cameraSelect, paceSelect, btnStepMode, speedSelect);
       transport.append(leftGroup, rightGroup);
 
       bar.append(scrubberRow, transport);
@@ -194,7 +242,8 @@
         root,
         stageWrap,
         viewport,
-        camera,
+        cameraSelect,
+        paceSelect,
         badge,
         fill,
         range,
@@ -236,7 +285,7 @@
       } = this.els;
 
       stageWrap.addEventListener("click", () => {
-        if (this.stepMode && !this.playing) {
+        if ((this.pauseMode === "step" || this.pauseMode === "page") && !this.playing) {
           this.play();
         } else {
           this.togglePlay();
@@ -249,11 +298,47 @@
       btnPrevBeat.addEventListener("click", () => this.stepBeat(-1));
       btnNextBeat.addEventListener("click", () => this.stepBeat(1));
 
+      const modeOrder = ["auto", "page", "step"];
+      const modeLabels = {
+        auto: "Auto",
+        page: this.isMangaPage ? "Pausa pág." : "Pausa panel",
+        step: "Paso a paso",
+      };
+      const modeBadges = {
+        auto: "Modo: Continuo",
+        page: this.isMangaPage ? "Modo: Pausa al final de página" : "Modo: Pausa al final de panel",
+        step: "Modo: Paso a paso",
+      };
       btnStepMode.addEventListener("click", () => {
-        this.stepMode = !this.stepMode;
-        btnStepMode.textContent = this.stepMode ? "Paso a paso" : "Auto";
-        btnStepMode.classList.toggle("active", this.stepMode);
-        this._showBadge(this.stepMode ? "Modo: Paso a paso" : "Modo: Continuo");
+        const next = modeOrder[(modeOrder.indexOf(this.pauseMode) + 1) % modeOrder.length];
+        this.pauseMode = next;
+        btnStepMode.textContent = modeLabels[next];
+        btnStepMode.classList.toggle("active", next !== "auto");
+        this._showBadge(modeBadges[next]);
+      });
+
+      this.els.paceSelect.addEventListener("change", (e) => {
+        const val = e.target.value;
+        if (val === "balanced" || val === "relaxed" || val === "off") {
+          this.readingPace = val;
+          try {
+            window.localStorage.setItem(paceKey, val);
+          } catch { /* Keep the selection for this session. */ }
+          const paceBadges = {
+            balanced: "Ritmo: Freno en texto",
+            relaxed: "Ritmo: Lectura pausada",
+            off: "Ritmo: Fijo",
+          };
+          this._showBadge(paceBadges[val]);
+        }
+      });
+
+      this.els.cameraSelect.addEventListener("change", (e) => {
+        this.smart = e.target.value === "smart";
+        try {
+          window.localStorage.setItem(styleKey, e.target.value);
+        } catch { /* Keep the selection for this session. */ }
+        this.seekTo(this.currentTimeMs);
       });
 
       speedSelect.addEventListener("change", (e) => {
@@ -282,7 +367,11 @@
         tooltip.classList.add("hidden");
       });
 
-      this._onResize = () => this._renderAt(this.currentTimeMs);
+      this._onResize = () => this.seekTo(this.currentTimeMs);
+      if (window.ResizeObserver) {
+        this.observer = new window.ResizeObserver(this._onResize);
+        this.observer.observe(this.els.viewport);
+      }
       window.addEventListener("resize", this._onResize);
     }
 
@@ -328,13 +417,57 @@
       }
     }
 
-    _mountPanel(panelIdx) {
+    _toggleDiagnostic(enabled) {
+      if (!this.diagnosticButton) return;
+      this.diagnostic?.remove();
+      this.diagnostic = null;
+      const panel = this.panels[this.activePanelIdx];
+      if (enabled && panel?.diagnosticSrc) {
+        this.pause(true);
+        this._finishFade();
+        const img = document.createElement("img");
+        img.className = "motion-diagnostic";
+        img.alt = "Viñetas numeradas por orden de lectura, enfoque celeste y globos amarillos";
+        img.onerror = () => {
+          if (this.diagnostic !== img || this.destroyed) return;
+          this._toggleDiagnostic(false);
+          this._showBadge("No se pudo cargar el diagnóstico");
+        };
+        this.diagnostic = img;
+        img.src = this.resolveImgUrl(panel.diagnosticSrc);
+        this.els.viewport.appendChild(img);
+        this._showBadge("Números · orden de lectura   |   Celeste · enfoque   |   Amarillo · globos");
+      }
+      this.diagnosticButton.classList.toggle("active", !!this.diagnostic);
+      this.diagnosticButton.setAttribute("aria-pressed", String(!!this.diagnostic));
+    }
+
+    _finishFade() {
+      this.outgoing?.remove();
+      this.outgoing = null;
+      if (this.scene) this.scene.style.opacity = "1";
+    }
+
+    _mountPanel(panelIdx, continuous) {
       const panel = this.panels[panelIdx];
       if (!panel) return;
+      this._finishFade();
+      if (continuous && this.smart && !this.reducedMotion && panelIdx === this.activePanelIdx + 1) {
+        this.outgoing = this.scene;
+      } else {
+        this.scene?.remove();
+      }
+      this.scene = document.createElement("div");
+      this.scene.className = "motion-scene";
+      const camera = document.createElement("div");
+      camera.className = "motion-camera";
+      this.scene.appendChild(camera);
+      this.els.viewport.appendChild(this.scene);
+      this.els.camera = camera;
+      this.plan = undefined;
       this.activePanelIdx = panelIdx;
-      const { camera, panelCounter } = this.els;
+      const { panelCounter } = this.els;
 
-      camera.innerHTML = "";
       this.layerEls = [];
 
       for (const layer of panel.layers || []) {
@@ -409,14 +542,15 @@
       return { cx, cy, scale };
     }
 
-    _renderAt(tMs) {
+    _renderAt(tMs, continuous = false) {
       if (this.destroyed || this.panels.length === 0) return;
       const t = clamp(tMs, 0, this.totalDurationMs);
       this.currentTimeMs = t;
 
       const pIdx = this._findPanelIndex(t);
       if (pIdx !== this.activePanelIdx) {
-        this._mountPanel(pIdx);
+        this._mountPanel(pIdx, continuous);
+        if (this.diagnostic) this._toggleDiagnostic(true);
       }
 
       const panel = this.panels[pIdx];
@@ -427,6 +561,46 @@
       const { viewport, camera, fill, range, timeDisplay } = this.els;
       const vpW = Math.max(1, viewport.clientWidth);
       const vpH = Math.max(1, viewport.clientHeight);
+      const usePlan = this.smart || (this.reducedMotion && panel.camera?.type === "pan-down");
+      if (usePlan &&
+          (this.plan === undefined || this.planW !== vpW || this.planH !== vpH)) {
+        this.planW = vpW;
+        this.planH = vpH;
+        this.plan = window.MotionCamera.buildCameraPlan(panel, this.isMangaPage, vpW, vpH, this.reducedMotion);
+      }
+      if (usePlan && this.plan) {
+        const { x, y, scale } = window.MotionCamera.evaluateCamera(this.plan, localMs);
+        camera.style.width = `${this.plan.width}px`;
+        camera.style.height = `${this.plan.height}px`;
+        camera.style.opacity = "1";
+        camera.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${scale})`;
+        for (const { layer, el } of this.layerEls) {
+          window.MotionTransitions.reveal(this.plan, layer, el, localMs, this.reducedMotion);
+        }
+        if (this.outgoing) {
+          const opacity = this._waitingForImage() ? 0 : window.MotionTransitions.fade(localMs);
+          if (opacity >= 1) this._finishFade();
+          else this.scene.style.opacity = String(opacity);
+        }
+      } else {
+        this._finishFade();
+        this._renderClassic(panel, pIdx, localMs, u, vpW, vpH);
+      }
+
+      const pct = (t / this.totalDurationMs) * 100;
+      fill.style.width = `${pct.toFixed(3)}%`;
+      range.value = String(Math.round(t));
+      timeDisplay.textContent = `${formatTimeMs(t)} / ${formatTimeMs(this.totalDurationMs)}`;
+    }
+
+    _waitingForImage() {
+      return this.outgoing && this.layerEls.some(({ layer, el }) =>
+        (layer.role === "bg" || (layer.role === "panel" && layer === this.plan?.sections[0])) && !el.complete);
+    }
+
+    _renderClassic(panel, pIdx, localMs, u, vpW, vpH) {
+      const { camera } = this.els;
+      const t = panel.startMs + localMs;
       const panelAspect = panel.width / panel.height;
       const vpAspect = vpW / vpH;
       const camType = panel.camera?.type || "ken-burns-in";
@@ -481,13 +655,14 @@
       // Soft exit fade on last 160ms if not the last panel
       const remainMs = panel.endMs - t;
       const isLast = pIdx === this.panels.length - 1;
-      const exitOpacity = !isLast && remainMs < 160 ? clamp(remainMs / 160, 0, 1) : 1;
+      const exitOpacity = !this.reducedMotion && !isLast && remainMs < 160 ? clamp(remainMs / 160, 0, 1) : 1;
 
       camera.style.opacity = exitOpacity.toFixed(3);
       camera.style.transform = `translate3d(${panX.toFixed(2)}px, ${panY.toFixed(2)}px, 0px) scale(${scale.toFixed(4)})`;
 
       // Animate individual layers
       for (const { layer, el } of this.layerEls) {
+        el.style.filter = "";
         const enterMs = Number(layer.enterMs) || 0;
         const animMs = Math.max(1, Number(layer.animMs) || 320);
         const rel = localMs - enterMs;
@@ -526,12 +701,60 @@
           el.style.transform = `translate3d(0px, ${ty.toFixed(2)}px, 0px)`;
         }
       }
+    }
 
-      // Sync bottom scrubber & time readout
-      const pct = (t / this.totalDurationMs) * 100;
-      fill.style.width = `${pct.toFixed(3)}%`;
-      range.value = String(Math.round(t));
-      timeDisplay.textContent = `${formatTimeMs(t)} / ${formatTimeMs(this.totalDurationMs)}`;
+    _pacingMultiplier(panel, localMs) {
+      if (!panel || this.pauseMode === "step" || this.readingPace === "off") return 1;
+      const isRelaxed = this.readingPace === "relaxed";
+      const durationMs = Math.max(1, panel.durationMs || panel.endMs - panel.startMs);
+
+      // Keep discrete camera transitions snappy while smart camera is actively moving
+      // (ignore full-duration ambient ken-burns / pan-down moves so page-end dwell still brakes)
+      if (this.plan && Array.isArray(this.plan.frames)) {
+        for (let i = 1; i < this.plan.frames.length; i++) {
+          const f = this.plan.frames[i];
+          if (f.move > 0 && f.move <= 800 && localMs >= f.at && localMs < f.at + f.move) {
+            return 1;
+          }
+        }
+      }
+
+      const layers = Array.isArray(panel.layers) ? panel.layers : [];
+      let bubbleCount = 0;
+      let activeBubble = null;
+      let nextEventMs = durationMs;
+
+      for (let i = 0; i < layers.length; i++) {
+        const l = layers[i];
+        if (l.role === "bubble") bubbleCount++;
+        const enterMs = Number(l.enterMs) || 0;
+        if (l.role === "bubble" && localMs >= enterMs) {
+          activeBubble = l;
+        } else if (activeBubble && enterMs > (Number(activeBubble.enterMs) || 0) && enterMs < nextEventMs) {
+          nextEventMs = enterMs;
+        }
+      }
+
+      if (activeBubble) {
+        const enterMs = Number(activeBubble.enterMs) || 0;
+        const animMs = Math.min(Number(activeBubble.animMs) || 280, 320);
+        if (localMs >= enterMs + animMs && localMs < nextEventMs) {
+          const panelArea = Math.max(1, (panel.width || 1) * (panel.height || 1));
+          const areaFrac = ((activeBubble.w || 0) * (activeBubble.h || 0)) / panelArea;
+          const glyphs = Number(activeBubble.glyphCount) || 0;
+          const densityBoost = glyphs >= 35 || areaFrac >= 0.08 ? 0.88 : 1;
+          const base = isRelaxed ? 0.46 : 0.62;
+          return clamp(base * densityBoost, 0.36, 1);
+        }
+      }
+
+      // Breathing dwell before switching to the next page/panel
+      const tailMs = bubbleCount === 0 && durationMs < 3200 ? Math.min(900, durationMs * 0.45) : 550;
+      if (localMs >= Math.max(260, durationMs - tailMs)) {
+        return isRelaxed ? 0.38 : 0.48;
+      }
+
+      return 1;
     }
 
     _tick(ts) {
@@ -541,14 +764,28 @@
       this.lastFrameTs = ts;
 
       const prevT = this.currentTimeMs;
-      let nextT = prevT + dt * this.playbackRate;
+      const pIdx = this._findPanelIndex(prevT);
+      const panel = pIdx >= 0 ? this.panels[pIdx] : null;
+      const localMs = panel ? Math.max(0, prevT - panel.startMs) : 0;
+      const pace = this._pacingMultiplier(panel, localMs);
+      const nextT = this._waitingForImage() ? prevT : prevT + dt * this.playbackRate * pace;
 
       // In step mode, pause automatically when crossing the next beat
-      if (this.stepMode) {
-        const nextBeat = this.allBeats.find((b) => b > prevT + 25);
+      if (this.pauseMode === "step") {
+        const nextBeat = this.allBeats.find((b) => b > prevT);
         if (nextBeat !== undefined && nextT >= nextBeat) {
-          this._renderAt(nextBeat);
+          this._renderAt(nextBeat, true);
           this.pause(true);
+          return;
+        }
+      } else if (this.pauseMode === "page" && panel && pIdx < this.panels.length - 1) {
+        const pageHoldT = Math.max(panel.startMs, panel.endMs - 1);
+        if (prevT < pageHoldT && nextT >= pageHoldT) {
+          this._renderAt(pageHoldT, true);
+          this.pause(true);
+          this._showBadge(
+            this.isMangaPage ? "Fin de página · Espacio para continuar" : "Fin de panel · Espacio para continuar"
+          );
           return;
         }
       }
@@ -559,14 +796,15 @@
         return;
       }
 
-      this._renderAt(nextT);
+      this._renderAt(nextT, true);
       this.rafId = requestAnimationFrame((now) => this._tick(now));
     }
 
     play() {
-      if (this.destroyed) return;
-      if (this.currentTimeMs >= this.totalDurationMs - 20) {
-        this.currentTimeMs = 0;
+      if (this.destroyed || this.playing) return;
+      if (this.diagnostic) this._toggleDiagnostic(false);
+      if (this.currentTimeMs >= this.totalDurationMs) {
+        this.seekTo(0);
       }
       this.playing = true;
       this.lastFrameTs = null;
@@ -596,6 +834,8 @@
     }
 
     seekTo(ms) {
+      this._finishFade();
+      this.lastFrameTs = null;
       this._renderAt(ms);
     }
 
@@ -614,12 +854,12 @@
         return;
       }
       if (delta > 0) {
-        const next = this.allBeats.find((b) => b > this.currentTimeMs + 30);
+        const next = this.allBeats.find((b) => b > this.currentTimeMs);
         this.seekTo(next !== undefined ? next : this.totalDurationMs);
       } else {
         let prev = 0;
         for (const b of this.allBeats) {
-          if (b < this.currentTimeMs - 80) prev = b;
+          if (b < this.currentTimeMs) prev = b;
           else break;
         }
         this.seekTo(prev);
@@ -628,7 +868,10 @@
 
     destroy() {
       this.destroyed = true;
+      if (this.diagnostic) this._toggleDiagnostic(false);
       this.pause(true);
+      this._finishFade();
+      this.observer?.disconnect();
       if (this.badgeTimer) clearTimeout(this.badgeTimer);
       if (this._onResize) window.removeEventListener("resize", this._onResize);
     }

@@ -32,6 +32,7 @@ class BubbleBox:
     h: int
     text_density: float
     mask: np.ndarray  # uint8 binary mask (0 or 255) cropped to (h, w)
+    glyph_count: int = 0
 
 
 @dataclass
@@ -333,12 +334,201 @@ def detect_bubbles(panel: PanelItem) -> List[BubbleBox]:
                 h=ph_b,
                 text_density=round(text_density, 4),
                 mask=padded_mask,
+                glyph_count=glyph_count,
+            )
+        )
+
+    # Second pass: enclosed dark/inverted speech bubbles (bright text on dark fill)
+    dark_fill = ((gray <= 38) & (sat <= 24)).astype(np.uint8) * 255
+    padded_dark = cv2.copyMakeBorder(dark_fill, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=255)
+    ff_dark = np.zeros((ph + 4, pw + 4), dtype=np.uint8)
+    cv2.floodFill(padded_dark, ff_dark, (0, 0), 128)
+    dark_interior = (padded_dark[1:-1, 1:-1] == 255).astype(np.uint8) * 255
+    dark_interior = cv2.morphologyEx(dark_interior, cv2.MORPH_CLOSE, k_close)
+    dark_interior = cv2.morphologyEx(dark_interior, cv2.MORPH_OPEN, k_open)
+
+    dark_contours, _ = cv2.findContours(dark_interior, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for cnt in dark_contours:
+        area = cv2.contourArea(cnt)
+        if area < min_area or area > max_area:
+            continue
+        x, y, w, h = cv2.boundingRect(cnt)
+        if w < 52 or h < 34:
+            continue
+        aspect = w / float(h)
+        if aspect < 0.25 or aspect > 5.0:
+            continue
+        hull = cv2.convexHull(cnt)
+        hull_area = cv2.contourArea(hull)
+        solidity = area / hull_area if hull_area > 0 else 0.0
+        if solidity < 0.62:
+            continue
+
+        local_mask = np.zeros((h, w), dtype=np.uint8)
+        shifted = cnt - np.array([[[x, y]]])
+        cv2.drawContours(local_mask, [shifted], -1, 255, thickness=cv2.FILLED)
+        k_erode = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+        inner_bool = cv2.erode(local_mask, k_erode) > 0
+        inner_pixels = int(np.count_nonzero(inner_bool))
+        if inner_pixels < 450:
+            continue
+
+        roi_gray = gray[y : y + h, x : x + w]
+        roi_sat = sat[y : y + h, x : x + w]
+        roi_rgb = rgb[y : y + h, x : x + w]
+
+        light_bool = (roi_gray >= 175) & inner_bool
+        bg_dark_bool = (roi_gray < 175) & inner_bool
+        bg_dark_count = int(np.count_nonzero(bg_dark_bool))
+        if bg_dark_count < 300:
+            continue
+
+        pure_dark_count = int(
+            np.count_nonzero((roi_gray <= 48) & (roi_sat <= 28) & bg_dark_bool)
+        )
+        if (pure_dark_count / float(bg_dark_count)) < 0.78:
+            continue
+        if float(roi_rgb[bg_dark_bool].std()) > 18.0:
+            continue
+
+        light_in_inner = int(np.count_nonzero(light_bool))
+        text_density = light_in_inner / float(inner_pixels)
+        if text_density < 0.012 or text_density > 0.45:
+            continue
+
+        num_labels, _, stats, _ = cv2.connectedComponentsWithStats(light_bool.astype(np.uint8), connectivity=8)
+        glyph_count = sum(
+            1 for lbl in range(1, num_labels) if 6 <= stats[lbl, cv2.CC_STAT_AREA] <= 3500
+        )
+        if glyph_count < 2:
+            continue
+
+        pad = 6
+        px0 = max(0, x - pad)
+        py0 = max(0, y - pad)
+        px1 = min(pw, x + w + pad)
+        py1 = min(ph, y + h + pad)
+        pw_b, ph_b = px1 - px0, py1 - py0
+
+        if any(
+            max(0, min(px1, c.x + c.w) - max(px0, c.x))
+            * max(0, min(py1, c.y + c.h) - max(py0, c.y))
+            / float(max(1, min(pw_b * ph_b, c.w * c.h)))
+            >= 0.35
+            for c in candidates
+        ):
+            continue
+
+        padded_mask = np.zeros((ph_b, pw_b), dtype=np.uint8)
+        shifted_p = cnt - np.array([[[px0, py0]]])
+        cv2.drawContours(padded_mask, [shifted_p], -1, 255, thickness=cv2.FILLED)
+        k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+        padded_mask = cv2.dilate(padded_mask, k_dil)
+
+        candidates.append(
+            BubbleBox(
+                x=px0,
+                y=py0,
+                w=pw_b,
+                h=ph_b,
+                text_density=round(text_density, 4),
+                mask=padded_mask,
+                glyph_count=glyph_count,
             )
         )
 
     # Sort bubbles in natural reading order: top-to-bottom bands, left-to-right within band
     candidates.sort(key=lambda b: (b.y // 90, b.x))
     return candidates
+
+
+def detect_residual_text_stops(panel: PanelItem, base_hold_ms: int) -> Tuple[int, List[dict]]:
+    """
+    Detect clustered text-like strokes outside detected bubbles.
+    Returns (bonus_hold_ms, text_stops) where text_stops gives vertical pause points
+    for tall pan-down panels that had no enclosed speech bubbles.
+    """
+    rgb = panel.image_rgb
+    ph, pw, _ = rgb.shape
+    if ph * pw < 10000:
+        return 0, []
+
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    binary = cv2.adaptiveThreshold(
+        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 15, 12
+    )
+    for b in panel.bubbles:
+        binary[b.y : b.y + b.h, b.x : b.x + b.w] = 0
+
+    num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    cell_counts: dict[Tuple[int, int], int] = {}
+    glyph_ys: List[Tuple[int, Tuple[int, int]]] = []
+
+    for lbl in range(1, num_labels):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        w = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        h = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        if area < 6 or area > 450 or w < 2 or w > 38 or h < 5 or h > 44:
+            continue
+        aspect = w / float(h)
+        fill = area / float(w * h)
+        if aspect < 0.15 or aspect > 4.0 or fill < 0.15 or fill > 0.85:
+            continue
+        cell = (int(centroids[lbl][0]) // 48, int(centroids[lbl][1]) // 48)
+        cell_counts[cell] = cell_counts.get(cell, 0) + 1
+        glyph_ys.append((int(centroids[lbl][1]), cell))
+
+    valid_cells = {cell for cell, cnt in cell_counts.items() if cnt >= 4}
+    clustered_ys = [y for y, cell in glyph_ys if cell in valid_cells]
+    clustered_total = len(clustered_ys)
+    if clustered_total < 10:
+        return 0, []
+
+    bonus_ms = int(min(2400, (clustered_total - 8) * 32))
+    if panel.bubbles or (ph / float(pw)) < 1.45:
+        return bonus_ms, []
+
+    # Group clustered glyphs into vertical reading bands for pan-down stops
+    band_h = max(220, ph // 6)
+    n_bands = max(1, (ph + band_h - 1) // band_h)
+    band_ys: List[List[int]] = [[] for _ in range(n_bands)]
+    for y in clustered_ys:
+        band_ys[min(n_bands - 1, y // band_h)].append(y)
+
+    raw_stops: List[Tuple[float, int]] = []
+    idx = 0
+    while idx < n_bands:
+        if len(band_ys[idx]) >= 10:
+            merged = list(band_ys[idx])
+            while idx + 1 < n_bands and len(band_ys[idx + 1]) >= 10:
+                idx += 1
+                merged.extend(band_ys[idx])
+            cy = float(np.median(merged)) / float(ph)
+            cy = max(0.12, min(0.88, cy))
+            raw_stops.append((cy, len(merged)))
+        idx += 1
+
+    if not raw_stops:
+        return bonus_ms, []
+
+    # Keep up to 3 strongest stops in vertical reading order
+    if len(raw_stops) > 3:
+        top3 = sorted(raw_stops, key=lambda s: -s[1])[:3]
+        raw_stops = sorted(top3, key=lambda s: s[0])
+
+    total_ms = base_hold_ms + bonus_ms
+    stops: List[dict] = []
+    cursor = 0
+    for cy, gcount in raw_stops:
+        hold_ms = int(max(950, min(1800, 650 + gcount * 28)))
+        ideal_at = int(cy * (total_ms - hold_ms))
+        at_ms = max(cursor + 320, min(total_ms - hold_ms - 260, ideal_at))
+        if at_ms + hold_ms >= total_ms - 200:
+            break
+        stops.append({"atMs": at_ms, "holdMs": hold_ms, "cy": round(cy, 4)})
+        cursor = at_ms + hold_ms
+
+    return bonus_ms, stops
 
 
 def emit_progress(percent: int, message: str) -> None:
@@ -392,6 +582,12 @@ def build_panel_assets_and_timeline(
             camera = {"type": "ken-burns-out", "fromScale": 1.05, "toScale": 1.0}
             base_hold_ms = 2400
 
+        if not panel.bubbles:
+            residual_bonus, text_stops = detect_residual_text_stops(panel, base_hold_ms)
+            base_hold_ms += residual_bonus
+            if text_stops:
+                camera["textStops"] = text_stops
+
         # Prepare clean background plate (inpaint bubble regions if requested)
         bg_rgb = panel.image_rgb.copy()
         if use_inpaint and panel.bubbles:
@@ -432,9 +628,10 @@ def build_panel_assets_and_timeline(
             rgba = np.dstack([crop_rgb, alpha])
             save_webp_rgba(rgba, motion_dir / b_filename)
 
-            # Estimate reading hold from bubble size and text density
-            text_score = (b.w * b.h * b.text_density) / 14000.0
-            read_ms = int(max(1050, min(2800, 950 + text_score * 900)))
+            # Estimate reading hold from glyph count and ink area
+            glyph_ms = b.glyph_count * 42
+            area_ms = ((b.w * b.h * b.text_density) / 14000.0) * 750.0
+            read_ms = int(max(1350, min(4800, 1050 + max(glyph_ms, area_ms))))
 
             layers.append(
                 {
@@ -447,12 +644,13 @@ def build_panel_assets_and_timeline(
                     "y": b.y,
                     "w": b.w,
                     "h": b.h,
+                    "glyphCount": b.glyph_count,
                 }
             )
             beats_rel_ms.append(bubble_cursor + 340)
             bubble_cursor += read_ms
 
-        panel_duration_ms = max(base_hold_ms, bubble_cursor + 450 if panel.bubbles else base_hold_ms)
+        panel_duration_ms = max(base_hold_ms, bubble_cursor + 850 if panel.bubbles else base_hold_ms)
         start_ms = cursor_ms
         end_ms = cursor_ms + panel_duration_ms
         cursor_ms = end_ms

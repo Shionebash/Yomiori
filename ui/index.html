@@ -638,8 +638,36 @@
     <div class="reader-stage" id="reader-stage"></div>
   </div>
 
+  <aside class="update-card hidden" id="update-card" role="dialog" aria-labelledby="update-card-title" aria-describedby="update-card-notes">
+    <div class="update-card-head">
+      <img class="update-card-chibi" src="assets/chibi-ready.png" alt="" />
+      <div class="update-card-heading">
+        <span class="update-card-eyebrow">Actualización disponible</span>
+        <h3 class="update-card-title" id="update-card-title">Yomiori v—</h3>
+      </div>
+      <button type="button" class="btn-ghost btn-sm update-card-close" id="btn-update-card-close" title="Cerrar" aria-label="Cerrar aviso de actualización">✕</button>
+    </div>
+    <div class="update-card-meta">
+      <span class="update-card-versions" id="update-card-versions">v— → v—</span>
+      <span class="update-card-date" id="update-card-date" hidden></span>
+    </div>
+    <div class="update-card-notes" id="update-card-notes"></div>
+    <div class="update-card-progress" id="update-card-progress" hidden>
+      <div class="update-card-progress-bar">
+        <div class="update-card-progress-fill" id="update-card-progress-fill"></div>
+      </div>
+      <div class="update-card-progress-text" id="update-card-progress-text" aria-live="polite"></div>
+    </div>
+    <div class="update-card-actions">
+      <button type="button" class="btn-primary" id="btn-update-card-install">Actualizar ahora</button>
+      <button type="button" class="btn-ghost" id="btn-update-card-later">Más tarde</button>
+    </div>
+  </aside>
+
   <div class="toast hidden" id="toast"></div>
 
+  <script src="motion-camera.js"></script>
+  <script src="motion-transitions.js"></script>
   <script src="motion-player.js"></script>
   <script src="novel-tts.js"></script>
   <script src="novel-reader.js"></script>

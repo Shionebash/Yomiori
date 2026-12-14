@@ -1,6 +1,6 @@
 # Referencia de Funciones — Yomiori (*Shiori Yomu*)
 
-Este documento especifica **qué debe hacer cada módulo y función** del proyecto, tanto en el backend Rust (`src/`) como en el frontend JavaScript (`ui/app.js`).
+Este documento describe las responsabilidades de los módulos de Rust y JavaScript. La [referencia de Modo Cine](MODO_CINE.md) detalla también las funciones de los analizadores de Python.
 
 ---
 
@@ -154,6 +154,17 @@ Este documento especifica **qué debe hacer cada módulo y función** del proyec
 | `renderLibrary()` / `renderHistory()` | Renderizan la biblioteca guardada y el historial de lectura con botón de continuación. |
 | `openSeriesDetail(series)` / `renderSeriesDetail(detail)` | Cargan y muestran detalle de serie con control de secuencia, filtros por fuente/idioma, ordenación y etiqueta **Externo ↗** para capítulos externos. |
 | `openChapter(ch)` / `openChapterAt(index)` | Abre capítulos externos en el navegador mediante `open_external_url`, o carga capítulos legibles en el lector respetando `content.default_mode` y registrando el historial. |
-| `renderReaderContent()` / `stepPage(delta)` | Renderiza el lector en modo Webtoon, Paginado o Novela y gestiona el avance de páginas. |
+| `renderReaderContent()` / `stepPage(delta)` | Renderiza el lector en modo Webtoon, Paginado, Novela o Cine. En Cine, el reproductor gestiona el avance de páginas y los puntos de lectura. |
 | `runDetector()` / `runScriptTest()` / `renderSettingsLists()` | Gestionan el detector de páginas (con resolución de ID canónico al abrir serie), probador de scripts y listas de fuentes/carpetas locales. |
 | `bindEvents()` / `init()` | Enlazan todos los eventos de interfaz, atajos de teclado (`Escape`, flechas) e inicializan la aplicación. |
+| `checkForUpdates()` / `formatUpdateDate()` / `showUpdateCard()` / `hideUpdateCard()` | Consultan las actualizaciones y presentan la versión disponible, su fecha y las notas de publicación. |
+| `installUpdate()` / `bindUpdateProgress()` / `setUpdateCardProgress()` | Inician la instalación, reciben `update-progress` y reflejan el avance o los errores en la tarjeta. |
+
+## 8. Modo Cine
+
+La [referencia técnica de Modo Cine](MODO_CINE.md) agrupa las funciones por etapa para facilitar el mantenimiento.
+
+- [Comandos de Tauri y resolución de archivos offline](MODO_CINE.md#recorrido-de-un-capítulo)
+- [Scripts del analizador, detección de viñetas y exportación](MODO_CINE.md#scripts-de-python)
+- [Cámara, transiciones y reproductor](MODO_CINE.md#cámara-transiciones-y-controles)
+- [Pruebas y entrega de Windows](MODO_CINE.md#pruebas-de-regresión-y-entrega)

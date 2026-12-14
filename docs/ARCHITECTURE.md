@@ -73,3 +73,9 @@ Para evitar popups, trackers y bloqueos de `Referer` sin exponer la red local:
 - Al iniciar (`load_default`), carga `yomiori_state.json` dentro de `data_local_dir()/Yomiori/`. Si aún no existe pero existe el archivo heredado `TomoReader/tomo_state.json`, migra automáticamente el estado en memoria.
 - Cada escritura serializa a `yomiori_state.json.tmp`, hace `sync_all()` a disco y reemplaza atómicamente con `fs::rename`.
 - Si un archivo existente está corrupto, crea una copia `.corrupt.<timestamp>.bak` antes de restaurar valores por defecto.
+
+### 4. Preparación y reproducción de Modo Cine
+
+El comando `analyze_chapter_motion` usa la descarga local y elige el analizador de manga o manhwa. El proceso auxiliar genera capas WebP y una secuencia en `motion/timeline.json`. Rust comunica el progreso mediante `motion-progress` y entrega la secuencia al lector con `get_motion_timeline`. La interfaz ajusta el encuadre al visor durante la reproducción.
+
+Consulta el [recorrido de un capítulo](MODO_CINE.md#recorrido-de-un-capítulo) para localizar cada etapa y la [guía de diagnóstico](MANGA_CINE.md) para comprobar las máscaras.
