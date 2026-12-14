@@ -38,11 +38,18 @@ const appState = {
   kindFilter: "all",
   ratingFilter: "all",
   activeLangs: ["es", "en"],
-  batchDownloading: false,
+  batchDownload: {
+    running: false,
+    current: 0,
+    total: 0,
+  },
   availableUpdate: null,
   installingUpdate: false,
   motionReady: new Set(),
   motionJobs: new Map(),
+  motionQueue: [],
+  motionQueueRunning: false,
+  motionSelected: new Set(),
   seq: {
     search: 0,
     detail: 0,
@@ -54,6 +61,11 @@ const appState = {
     source: "all",
     lang: "all",
     sortAsc: false,
+  },
+  detailRange: {
+    open: false,
+    startKey: "",
+    endKey: "",
   },
   lastDetection: null,
   reader: {
@@ -203,6 +215,169 @@ function isChapterMotionReady(sourceId, chapterId) {
   return appState.motionReady.has(motionChapterKey(sourceId, chapterId));
 }
 
+function getMotionQueuePosition(key) {
+  const idx = appState.motionQueue.findIndex((item) => item.key === key);
+  return idx >= 0 ? idx + 1 : 0;
+}
+
+function getRunningMotionJob() {
+  for (const [key, job] of appState.motionJobs.entries()) {
+    if (job?.running) return { key, job };
+  }
+  return null;
+}
+
+function syncMotionViews() {
+  if (appState.activeView === "downloads") renderDownloads();
+  if (appState.activeView === "detail" && appState.currentDetail) {
+    renderSeriesDetail(appState.currentDetail);
+  }
+}
+
+function pruneMotionStateForDownloads() {
+  const validKeys = new Set(
+    (appState.data?.downloads || []).map((d) => motionChapterKey(d.source_id, d.chapter_id))
+  );
+  for (const key of [...appState.motionSelected]) {
+    if (!validKeys.has(key)) appState.motionSelected.delete(key);
+  }
+  if (appState.motionQueue.length > 0) {
+    appState.motionQueue = appState.motionQueue.filter((item) => validKeys.has(item.key));
+  }
+}
+
+function enqueueMotionAnalysis(items, opts = {}) {
+  const list = Array.isArray(items) ? items : [];
+  let added = 0;
+  for (const item of list) {
+    if (!item?.sourceId || !item?.chapterId) continue;
+    const key = motionChapterKey(item.sourceId, item.chapterId);
+    if (!isChapterDownloaded(item.sourceId, item.chapterId)) continue;
+    if (appState.motionJobs.get(key)?.running) continue;
+    if (appState.motionQueue.some((q) => q.key === key)) continue;
+    appState.motionQueue.push({
+      key,
+      sourceId: item.sourceId,
+      chapterId: item.chapterId,
+      title: item.title || "Capítulo",
+    });
+    added++;
+  }
+
+  if (added === 0) {
+    if (!opts.silent) {
+      showToast("No hay capítulos nuevos para añadir a la cola de Modo Cine.");
+    }
+    return 0;
+  }
+
+  if (!opts.silent) {
+    if (added > 1) {
+      showToast(`${added} capítulos añadidos a la cola de Modo Cine.`, "ready");
+    } else if (appState.motionQueueRunning || getRunningMotionJob()) {
+      const last = appState.motionQueue[appState.motionQueue.length - 1];
+      showToast(`"${last.title}" añadido a la cola de Modo Cine (#${appState.motionQueue.length}).`);
+    }
+  }
+
+  syncMotionViews();
+  processMotionQueue();
+  return added;
+}
+
+function removeFromMotionQueue(key) {
+  const before = appState.motionQueue.length;
+  appState.motionQueue = appState.motionQueue.filter((item) => item.key !== key);
+  if (appState.motionQueue.length !== before) {
+    syncMotionViews();
+  }
+}
+
+function clearMotionQueue() {
+  if (appState.motionQueue.length === 0) return;
+  const count = appState.motionQueue.length;
+  appState.motionQueue = [];
+  showToast(`Se quitaron ${count} capítulo${count === 1 ? "" : "s"} de la cola de Modo Cine.`);
+  syncMotionViews();
+}
+
+async function processMotionQueue() {
+  if (appState.motionQueueRunning) return;
+  appState.motionQueueRunning = true;
+  try {
+    while (appState.motionQueue.length > 0) {
+      const next = appState.motionQueue.shift();
+      if (!next) continue;
+      if (!isChapterDownloaded(next.sourceId, next.chapterId)) {
+        syncMotionViews();
+        continue;
+      }
+      await runMotionAnalysisForChapter(next.sourceId, next.chapterId, next.title, {
+        fromQueue: true,
+      });
+    }
+  } finally {
+    appState.motionQueueRunning = false;
+    syncMotionViews();
+  }
+}
+
+async function runBatchDownload(series, chaptersToDownload, emptyMsg) {
+  if (appState.batchDownload.running) return;
+  const pending = (chaptersToDownload || []).filter(
+    (c) => c && !c.external_url && !isChapterDownloaded(c.source_id, c.id)
+  );
+  if (pending.length === 0) {
+    showToast(emptyMsg || "Todos los capítulos seleccionados ya están guardados offline.");
+    return;
+  }
+
+  appState.batchDownload = {
+    running: true,
+    current: 0,
+    total: pending.length,
+  };
+  if (appState.activeView === "detail" && appState.currentDetail) {
+    renderSeriesDetail(appState.currentDetail);
+  }
+
+  let okCount = 0;
+  for (let i = 0; i < pending.length; i++) {
+    if (!appState.batchDownload.running) break;
+    const ch = pending[i];
+    appState.batchDownload.current = i + 1;
+    const cancelBtn = document.getElementById("btn-cancel-batch-dl");
+    if (cancelBtn) {
+      cancelBtn.textContent = `Detener (${i + 1}/${pending.length})`;
+    }
+    try {
+      await invoke("download_chapter", { series, chapter: ch });
+      okCount++;
+      await refreshState();
+      if (appState.activeView === "detail" && appState.currentDetail) {
+        renderSeriesDetail(appState.currentDetail);
+      }
+    } catch (err) {
+      showToast(`Error en "${ch.title}": ${err}`);
+    }
+  }
+
+  const cancelled = !appState.batchDownload.running;
+  appState.batchDownload = { running: false, current: 0, total: 0 };
+  showToast(
+    cancelled
+      ? `Descarga detenida (${okCount} capítulo${okCount === 1 ? "" : "s"} guardado${okCount === 1 ? "" : "s"}).`
+      : `Descargados ${okCount} capítulo${okCount === 1 ? "" : "s"} para modo offline.`,
+    okCount > 0 ? "ready" : undefined
+  );
+  if (appState.activeView === "detail" && appState.currentDetail) {
+    renderSeriesDetail(appState.currentDetail);
+  }
+  if (appState.activeView === "downloads") {
+    renderDownloads();
+  }
+}
+
 function renderMotionProgressMarkup(key) {
   const job = appState.motionJobs.get(key);
   if (!job || (!job.running && !job.error)) return "";
@@ -221,17 +396,21 @@ function renderMotionProgressMarkup(key) {
   </div>`;
 }
 
-async function runMotionAnalysisForChapter(sourceId, chapterId, chapterTitle) {
+async function runMotionAnalysisForChapter(sourceId, chapterId, chapterTitle, opts = {}) {
   const key = motionChapterKey(sourceId, chapterId);
   if (appState.motionJobs.get(key)?.running) return;
+  if (!opts.fromQueue) {
+    enqueueMotionAnalysis([{ sourceId, chapterId, title: chapterTitle }]);
+    return;
+  }
   appState.motionJobs.set(key, {
     running: true,
     percent: 2,
+    title: chapterTitle || "Capítulo",
     message: "Iniciando analizador de paneles…",
     error: null,
   });
-  if (appState.activeView === "downloads") renderDownloads();
-  if (appState.activeView === "detail" && appState.currentDetail) renderSeriesDetail(appState.currentDetail);
+  syncMotionViews();
 
   try {
     await invoke("analyze_chapter_motion", { sourceId, chapterId });
@@ -242,14 +421,14 @@ async function runMotionAnalysisForChapter(sourceId, chapterId, chapterTitle) {
     appState.motionJobs.set(key, {
       running: false,
       percent: 0,
+      title: chapterTitle || "Capítulo",
       message: "Error durante el análisis",
       error: String(err),
     });
     showToast(`No se pudo preparar Modo Cine: ${err}`);
   }
 
-  if (appState.activeView === "downloads") renderDownloads();
-  if (appState.activeView === "detail" && appState.currentDetail) renderSeriesDetail(appState.currentDetail);
+  syncMotionViews();
   const readerOpen = !document.getElementById("reader-overlay").classList.contains("hidden");
   const activeCh = appState.reader.chapters?.[appState.reader.chapterIndex];
   if (
@@ -479,6 +658,7 @@ async function refreshState() {
   } catch (_) {
     // Keep existing set if command unavailable
   }
+  pruneMotionStateForDownloads();
 
   applyTheme(
     appState.data.settings.theme || "dark",
@@ -677,11 +857,100 @@ function renderDownloads() {
   }
 
   const groupArr = [...groups.values()];
-  listEl.innerHTML = groupArr
+  const imageDownloads = downloads.filter(
+    (d) => d.content_type === "images" && d.series?.kind !== "novel"
+  );
+  const pendingCineAll = imageDownloads.filter((d) => {
+    const k = motionChapterKey(d.source_id, d.chapter_id);
+    return (
+      !isChapterMotionReady(d.source_id, d.chapter_id) &&
+      !appState.motionJobs.get(k)?.running &&
+      getMotionQueuePosition(k) === 0
+    );
+  });
+  const selectedItems = imageDownloads.filter((d) =>
+    appState.motionSelected.has(motionChapterKey(d.source_id, d.chapter_id))
+  );
+  const allImagesSelected =
+    imageDownloads.length > 0 && selectedItems.length === imageDownloads.length;
+  const runningInfo = getRunningMotionJob();
+  const queueLen = appState.motionQueue.length;
+
+  const queueBannerHtml =
+    runningInfo || queueLen > 0
+      ? `<div class="motion-queue-banner">
+          <div class="motion-queue-info">
+            <span class="motion-queue-dot"></span>
+            <span>
+              <strong>Cola Modo Cine:</strong>
+              ${
+                runningInfo
+                  ? `Analizando "${escapeHtml(runningInfo.job.title || "capítulo")}" (<span data-motion-queue-pct="${escapeHtml(runningInfo.key)}">${runningInfo.job.percent || 0}%</span>)`
+                  : "Preparando siguiente capítulo…"
+              }
+              ${queueLen > 0 ? ` · ${queueLen} en espera` : ""}
+            </span>
+          </div>
+          ${
+            queueLen > 0
+              ? `<button type="button" class="btn-danger btn-xs" id="btn-clear-motion-queue">Vaciar cola (${queueLen})</button>`
+              : ""
+          }
+        </div>`
+      : "";
+
+  const toolbarHtml =
+    imageDownloads.length > 0
+      ? `<div class="downloads-toolbar">
+          <div class="downloads-toolbar-actions">
+            <button type="button" class="btn-primary btn-sm" id="btn-cine-queue-all" ${
+              pendingCineAll.length === 0 ? "disabled" : ""
+            } title="Poner en cola todos los capítulos descargados sin Modo Cine">
+              🎬 Escanear todos (${pendingCineAll.length})
+            </button>
+            <button type="button" class="btn-secondary btn-sm" id="btn-cine-select-pending" ${
+              pendingCineAll.length === 0 ? "disabled" : ""
+            }>Seleccionar pendientes</button>
+            <button type="button" class="btn-ghost btn-sm" id="btn-cine-select-all">
+              ${allImagesSelected ? "Deseleccionar todos" : "Seleccionar todos"}
+            </button>
+            ${
+              selectedItems.length > 0
+                ? `<button type="button" class="btn-motion-chapter is-ready" id="btn-cine-queue-selected">
+                    🎬 Poner en cola (${selectedItems.length})
+                  </button>
+                  <button type="button" class="btn-ghost btn-xs" id="btn-cine-clear-selection">Limpiar</button>`
+                : ""
+            }
+          </div>
+          ${queueBannerHtml}
+        </div>`
+      : "";
+
+  const cardsHtml = groupArr
     .map((g, idx) => {
       const cover = g.series.cover_url
         ? `<img class="download-cover-thumb" src="${proxyImg(g.series.cover_url, safeOrigin(g.series.url))}" alt="${escapeHtml(g.series.title)}" loading="lazy" />`
         : `<div class="download-cover-thumb"></div>`;
+      const seriesImageChapters = g.chapters.filter(
+        (d) => d.content_type === "images" && g.series.kind !== "novel"
+      );
+      const seriesPendingCine = seriesImageChapters.filter((d) => {
+        const k = motionChapterKey(d.source_id, d.chapter_id);
+        return (
+          !isChapterMotionReady(d.source_id, d.chapter_id) &&
+          !appState.motionJobs.get(k)?.running &&
+          getMotionQueuePosition(k) === 0
+        );
+      });
+      const seriesSelectedCount = seriesImageChapters.filter((d) =>
+        appState.motionSelected.has(motionChapterKey(d.source_id, d.chapter_id))
+      ).length;
+      const seriesAllSelected =
+        seriesImageChapters.length > 0 && seriesSelectedCount === seriesImageChapters.length;
+      const seriesIndeterminate =
+        seriesSelectedCount > 0 && seriesSelectedCount < seriesImageChapters.length;
+
       const chaptersHtml = g.chapters
         .map((d, chIdx) => {
           const isImages = d.content_type === "images" && g.series.kind !== "novel";
@@ -689,10 +958,17 @@ function renderDownloads() {
           const ready = isImages && isChapterMotionReady(d.source_id, d.chapter_id);
           const job = appState.motionJobs.get(mKey);
           const running = Boolean(job?.running);
+          const queuePos = isImages ? getMotionQueuePosition(mKey) : 0;
+          const isSelected = isImages && appState.motionSelected.has(mKey);
           let motionControls = "";
           if (isImages) {
             if (running) {
               motionControls = `<button type="button" class="btn-motion-chapter is-running" disabled>🎬 ${job.percent || 0}%</button>`;
+            } else if (queuePos > 0) {
+              motionControls = `
+                <span class="btn-motion-chapter is-queued">⏳ En cola #${queuePos}</span>
+                <button type="button" class="btn-ghost btn-xs" data-dl-unqueue-cine="${escapeHtml(mKey)}" title="Quitar de la cola">✕</button>
+              `;
             } else if (ready) {
               motionControls = `
                 <button type="button" class="btn-motion-chapter is-ready" data-dl-open-cine="${idx}:${chIdx}" title="Abrir directamente en Modo Cine">✓ Cine listo</button>
@@ -702,12 +978,18 @@ function renderDownloads() {
               motionControls = `<button type="button" class="btn-motion-chapter" data-dl-analyze-cine="${idx}:${chIdx}" title="Analizar paneles y globos para Modo Cine">🎬 Preparar Cine</button>`;
             }
           }
+          const checkboxHtml = isImages
+            ? `<input type="checkbox" class="cine-select-cb" data-dl-select-ch="${escapeHtml(mKey)}" ${isSelected ? "checked" : ""} aria-label="Seleccionar ${escapeHtml(d.chapter_title)}" title="Seleccionar para cola de Modo Cine" />`
+            : "";
           return `
             <div class="download-chapter-item">
-              <div class="download-chapter-row">
-                <div class="download-chapter-meta">
-                  <span class="download-chapter-title">${escapeHtml(d.chapter_title)}</span>
-                  <span class="download-chapter-sub">${escapeHtml(d.source_name)} · ${d.page_count} ${isImages ? "págs" : "párrafos"} · ${formatBytes(d.size_bytes || 0)}</span>
+              <div class="download-chapter-row ${isSelected ? "is-selected" : ""}">
+                <div class="download-chapter-left">
+                  ${checkboxHtml}
+                  <div class="download-chapter-meta">
+                    <span class="download-chapter-title">${escapeHtml(d.chapter_title)}</span>
+                    <span class="download-chapter-sub">${escapeHtml(d.source_name)} · ${d.page_count} ${isImages ? "págs" : "párrafos"} · ${formatBytes(d.size_bytes || 0)}</span>
+                  </div>
                 </div>
                 <div class="chapter-actions">
                   ${motionControls}
@@ -733,6 +1015,19 @@ function renderDownloads() {
               </div>
             </div>
             <div class="btn-row">
+              ${
+                seriesImageChapters.length > 0
+                  ? `<label class="cine-series-select" title="Seleccionar todos los capítulos de esta serie">
+                      <input type="checkbox" class="cine-select-cb" data-dl-select-series="${idx}" data-indeterminate="${seriesIndeterminate ? "1" : "0"}" ${seriesAllSelected ? "checked" : ""} />
+                      <span>Seleccionar</span>
+                    </label>`
+                  : ""
+              }
+              ${
+                seriesPendingCine.length > 0
+                  ? `<button type="button" class="btn-motion-chapter" data-dl-cine-series="${idx}" title="Poner en cola el escaneo de Modo Cine para esta serie">🎬 Escanear serie (${seriesPendingCine.length})</button>`
+                  : ""
+              }
               <button class="btn-primary btn-sm" data-open-offline="${idx}">Abrir offline</button>
               <button class="btn-danger btn-sm" data-del-offline-series="${escapeHtml(g.seriesKey)}">Eliminar</button>
             </div>
@@ -744,6 +1039,126 @@ function renderDownloads() {
       `;
     })
     .join("");
+
+  listEl.innerHTML = `${toolbarHtml}${cardsHtml}`;
+
+  listEl.querySelectorAll("[data-dl-select-series]").forEach((cb) => {
+    if (cb.dataset.indeterminate === "1") cb.indeterminate = true;
+    cb.addEventListener("change", () => {
+      const g = groupArr[Number(cb.dataset.dlSelectSeries)];
+      if (!g) return;
+      for (const d of g.chapters) {
+        if (d.content_type === "images" && g.series.kind !== "novel") {
+          const k = motionChapterKey(d.source_id, d.chapter_id);
+          if (cb.checked) appState.motionSelected.add(k);
+          else appState.motionSelected.delete(k);
+        }
+      }
+      renderDownloads();
+    });
+  });
+
+  listEl.querySelectorAll("[data-dl-select-ch]").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      const key = cb.dataset.dlSelectCh;
+      if (cb.checked) appState.motionSelected.add(key);
+      else appState.motionSelected.delete(key);
+      renderDownloads();
+    });
+  });
+
+  const queueAllBtn = document.getElementById("btn-cine-queue-all");
+  if (queueAllBtn) {
+    queueAllBtn.addEventListener("click", () => {
+      enqueueMotionAnalysis(
+        pendingCineAll.map((d) => ({
+          sourceId: d.source_id,
+          chapterId: d.chapter_id,
+          title: d.chapter_title,
+        }))
+      );
+    });
+  }
+
+  const selectPendingBtn = document.getElementById("btn-cine-select-pending");
+  if (selectPendingBtn) {
+    selectPendingBtn.addEventListener("click", () => {
+      appState.motionSelected.clear();
+      pendingCineAll.forEach((d) =>
+        appState.motionSelected.add(motionChapterKey(d.source_id, d.chapter_id))
+      );
+      renderDownloads();
+    });
+  }
+
+  const selectAllBtn = document.getElementById("btn-cine-select-all");
+  if (selectAllBtn) {
+    selectAllBtn.addEventListener("click", () => {
+      if (allImagesSelected) {
+        appState.motionSelected.clear();
+      } else {
+        imageDownloads.forEach((d) =>
+          appState.motionSelected.add(motionChapterKey(d.source_id, d.chapter_id))
+        );
+      }
+      renderDownloads();
+    });
+  }
+
+  const queueSelectedBtn = document.getElementById("btn-cine-queue-selected");
+  if (queueSelectedBtn) {
+    queueSelectedBtn.addEventListener("click", () => {
+      const toQueue = selectedItems.map((d) => ({
+        sourceId: d.source_id,
+        chapterId: d.chapter_id,
+        title: d.chapter_title,
+      }));
+      appState.motionSelected.clear();
+      enqueueMotionAnalysis(toQueue);
+    });
+  }
+
+  const clearSelBtn = document.getElementById("btn-cine-clear-selection");
+  if (clearSelBtn) {
+    clearSelBtn.addEventListener("click", () => {
+      appState.motionSelected.clear();
+      renderDownloads();
+    });
+  }
+
+  const clearQueueBtn = document.getElementById("btn-clear-motion-queue");
+  if (clearQueueBtn) {
+    clearQueueBtn.addEventListener("click", () => clearMotionQueue());
+  }
+
+  listEl.querySelectorAll("[data-dl-cine-series]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const g = groupArr[Number(btn.dataset.dlCineSeries)];
+      if (!g) return;
+      const pending = g.chapters.filter((d) => {
+        if (d.content_type !== "images" || g.series.kind === "novel") return false;
+        const k = motionChapterKey(d.source_id, d.chapter_id);
+        return (
+          !isChapterMotionReady(d.source_id, d.chapter_id) &&
+          !appState.motionJobs.get(k)?.running &&
+          getMotionQueuePosition(k) === 0
+        );
+      });
+      enqueueMotionAnalysis(
+        pending.map((d) => ({
+          sourceId: d.source_id,
+          chapterId: d.chapter_id,
+          title: d.chapter_title,
+        }))
+      );
+    });
+  });
+
+  listEl.querySelectorAll("[data-dl-unqueue-cine]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      removeFromMotionQueue(btn.dataset.dlUnqueueCine);
+    });
+  });
 
   const buildOfflineDetail = (g) => ({
     summary: g.series,
@@ -769,6 +1184,7 @@ function renderDownloads() {
       const offlineDetail = buildOfflineDetail(g);
       appState.currentDetail = offlineDetail;
       appState.detailFilter = { source: "all", lang: "all", sortAsc: false };
+      appState.detailRange = { open: false, startKey: "", endKey: "" };
       switchView("detail");
       document.getElementById("btn-toggle-bookmark").textContent = isBookmarked(g.series)
         ? "✓ En Biblioteca"
@@ -805,7 +1221,9 @@ function renderDownloads() {
       const g = groupArr[gIdx];
       const d = g?.chapters?.[cIdx];
       if (!d) return;
-      runMotionAnalysisForChapter(d.source_id, d.chapter_id, d.chapter_title);
+      enqueueMotionAnalysis([
+        { sourceId: d.source_id, chapterId: d.chapter_id, title: d.chapter_title },
+      ]);
     });
   });
 
@@ -870,6 +1288,7 @@ async function openSeriesDetail(series) {
   const mySeq = ++appState.seq.detail;
   switchView("detail");
   appState.detailFilter = { source: "all", lang: "all", sortAsc: false };
+  appState.detailRange = { open: false, startKey: "", endKey: "" };
   const container = document.getElementById("detail-content");
   const srcList = series.sources && series.sources.length > 0 ? series.sources : null;
   const srcCount = srcList ? srcList.length : 1;
@@ -1010,6 +1429,50 @@ function renderSeriesDetail(detail) {
     ),
   ].join("");
 
+  const downloadableChrono = (
+    appState.detailFilter.sortAsc ? visibleChapters : [...visibleChapters].reverse()
+  ).filter((c) => !c.external_url);
+
+  const chronoKeys = downloadableChrono.map((c) => motionChapterKey(c.source_id, c.id));
+  if (downloadableChrono.length > 0) {
+    if (!chronoKeys.includes(appState.detailRange.startKey)) {
+      const firstUndownloaded = downloadableChrono.find(
+        (c) => !isChapterDownloaded(c.source_id, c.id)
+      );
+      appState.detailRange.startKey = firstUndownloaded
+        ? motionChapterKey(firstUndownloaded.source_id, firstUndownloaded.id)
+        : chronoKeys[0];
+    }
+    if (!chronoKeys.includes(appState.detailRange.endKey)) {
+      appState.detailRange.endKey = chronoKeys[chronoKeys.length - 1];
+    }
+    const sIdx = chronoKeys.indexOf(appState.detailRange.startKey);
+    const eIdx = chronoKeys.indexOf(appState.detailRange.endKey);
+    if (sIdx > eIdx) {
+      appState.detailRange.endKey = appState.detailRange.startKey;
+    }
+  } else {
+    appState.detailRange.open = false;
+  }
+
+  const rangeStartIdx = Math.max(0, chronoKeys.indexOf(appState.detailRange.startKey));
+  const rangeEndIdx = Math.max(rangeStartIdx, chronoKeys.indexOf(appState.detailRange.endKey));
+  const rangeSlice = downloadableChrono.slice(rangeStartIdx, rangeEndIdx + 1);
+  const rangePending = rangeSlice.filter((c) => !isChapterDownloaded(c.source_id, c.id));
+
+  const seriesPendingCine =
+    summary.kind === "novel"
+      ? []
+      : downloadableChrono.filter((c) => {
+          const k = motionChapterKey(c.source_id, c.id);
+          return (
+            isChapterDownloaded(c.source_id, c.id) &&
+            !isChapterMotionReady(c.source_id, c.id) &&
+            !appState.motionJobs.get(k)?.running &&
+            getMotionQueuePosition(k) === 0
+          );
+        });
+
   const chaptersHtml =
     visibleChapters.length === 0
       ? renderMascotState("no-results", "No hay capítulos disponibles con los filtros seleccionados.")
@@ -1025,17 +1488,21 @@ function renderSeriesDetail(detail) {
             const mKey = motionChapterKey(ch.source_id, ch.id);
             const motionReady = canMotion && isChapterMotionReady(ch.source_id, ch.id);
             const motionJob = canMotion ? appState.motionJobs.get(mKey) : null;
+            const motionQueuePos = canMotion ? getMotionQueuePosition(mKey) : 0;
             const motionBtnHtml = !canMotion
               ? ""
               : motionJob?.running
                 ? `<button type="button" class="btn-motion-chapter is-running" data-motion-idx="${idx}" disabled>🎬 ${motionJob.percent || 0}%</button>`
-                : motionReady
-                  ? `<button type="button" class="btn-motion-chapter is-ready" data-motion-open-idx="${idx}" title="Abrir en Modo Cine">✓ Cine</button>`
-                  : `<button type="button" class="btn-motion-chapter" data-motion-idx="${idx}" title="Preparar secuencia animada (Modo Cine)">🎬 Cine</button>`;
+                : motionQueuePos > 0
+                  ? `<button type="button" class="btn-motion-chapter is-queued" data-motion-unqueue-key="${escapeHtml(mKey)}" title="En cola de Modo Cine (clic para quitar)">⏳ #${motionQueuePos}</button>`
+                  : motionReady
+                    ? `<button type="button" class="btn-motion-chapter is-ready" data-motion-open-idx="${idx}" title="Abrir en Modo Cine">✓ Cine</button>`
+                    : `<button type="button" class="btn-motion-chapter" data-motion-idx="${idx}" title="Preparar secuencia animada (Modo Cine)">🎬 Cine</button>`;
             const actionPill = isExternal
               ? `<span class="tag-pill chapter-external">Externo ↗</span>`
               : `<div class="chapter-actions">
                   ${motionBtnHtml}
+                  <button type="button" class="btn-dl-from" data-dl-from-idx="${idx}" title="Descargar desde este capítulo en adelante (hasta el último)" ${appState.batchDownload.running ? "disabled" : ""}>⇊</button>
                   <button type="button" class="btn-dl-chapter ${downloaded ? "is-downloaded" : ""}" data-dl-idx="${idx}" title="${downloaded ? "Guardado offline (clic para eliminar)" : "Descargar para leer offline"}">${downloaded ? "✓ Offline" : "⬇"}</button>
                   <span class="tag-pill">${readSet.has(ch.id) ? "Leído" : "Leer →"}</span>
                 </div>`;
@@ -1058,6 +1525,38 @@ function renderSeriesDetail(detail) {
         `;
           })
           .join("");
+
+  const rangeOptionsHtml = (selectedKey) =>
+    downloadableChrono
+      .map((c) => {
+        const key = motionChapterKey(c.source_id, c.id);
+        const dlMark = isChapterDownloaded(c.source_id, c.id) ? " ✓" : "";
+        return `<option value="${escapeHtml(key)}" ${key === selectedKey ? "selected" : ""}>${escapeHtml(c.title)}${dlMark}</option>`;
+      })
+      .join("");
+
+  const rangeBarHtml =
+    appState.detailRange.open && downloadableChrono.length > 0
+      ? `<div class="chapters-range-bar">
+          <div class="range-fields">
+            <label class="range-field">
+              <span class="filter-label">Desde</span>
+              <select id="dl-range-start" class="range-select">${rangeOptionsHtml(appState.detailRange.startKey)}</select>
+            </label>
+            <label class="range-field">
+              <span class="filter-label">Hasta</span>
+              <select id="dl-range-end" class="range-select">${rangeOptionsHtml(appState.detailRange.endKey)}</select>
+            </label>
+          </div>
+          <div class="range-actions">
+            <span class="range-summary">${rangePending.length} pendiente${rangePending.length === 1 ? "" : "s"} (de ${rangeSlice.length})</span>
+            <button type="button" class="btn-primary btn-sm" id="btn-download-range" ${
+              rangePending.length === 0 || appState.batchDownload.running ? "disabled" : ""
+            }>⬇ Descargar rango (${rangePending.length})</button>
+            <button type="button" class="btn-ghost btn-xs" id="btn-close-dl-range" title="Cerrar selector">✕</button>
+          </div>
+        </div>`
+      : "";
 
   const container = document.getElementById("detail-content");
   container.innerHTML = `
@@ -1089,10 +1588,16 @@ function renderSeriesDetail(detail) {
             appState.detailFilter.sortAsc ? "Más antiguos ↑" : "Más nuevos ↓"
           }</button>
           ${
-            visibleChapters.some((c) => !c.external_url)
-              ? `<button class="btn-secondary btn-sm" id="btn-download-visible">${
-                  appState.batchDownloading ? "Detener descarga" : "⬇ Descargar visibles"
-                }</button>`
+            downloadableChrono.length > 0
+              ? appState.batchDownload.running
+                ? `<button class="btn-danger btn-sm" id="btn-cancel-batch-dl">Detener (${appState.batchDownload.current}/${appState.batchDownload.total})</button>`
+                : `<button class="btn-secondary btn-sm ${appState.detailRange.open ? "is-active" : ""}" id="btn-toggle-dl-range">⬇ Desde capítulo…</button>
+                   <button class="btn-secondary btn-sm" id="btn-download-visible">⬇ Descargar visibles</button>`
+              : ""
+          }
+          ${
+            seriesPendingCine.length > 0
+              ? `<button class="btn-motion-chapter" id="btn-series-cine-queue" title="Poner en cola el escaneo de Modo Cine para los capítulos descargados">🎬 Cola Cine (${seriesPendingCine.length})</button>`
               : ""
           }
           ${
@@ -1116,6 +1621,7 @@ function renderSeriesDetail(detail) {
             </div>`
           : ""
       }
+      ${rangeBarHtml}
       <div id="chapters-list">${chaptersHtml}</div>
     </div>
   `;
@@ -1179,12 +1685,36 @@ function renderSeriesDetail(detail) {
     });
   });
 
+  container.querySelectorAll("[data-dl-from-idx]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const ch = visibleChapters[Number(btn.dataset.dlFromIdx)];
+      if (!ch) return;
+      const key = motionChapterKey(ch.source_id, ch.id);
+      const startPos = chronoKeys.indexOf(key);
+      if (startPos < 0) return;
+      const targetSlice = downloadableChrono.slice(startPos);
+      runBatchDownload(
+        summary,
+        targetSlice,
+        `Todos los capítulos desde "${ch.title}" ya están guardados offline.`
+      );
+    });
+  });
+
   container.querySelectorAll("[data-motion-idx]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
       const ch = visibleChapters[Number(btn.dataset.motionIdx)];
       if (!ch) return;
-      runMotionAnalysisForChapter(ch.source_id, ch.id, ch.title);
+      enqueueMotionAnalysis([{ sourceId: ch.source_id, chapterId: ch.id, title: ch.title }]);
+    });
+  });
+
+  container.querySelectorAll("[data-motion-unqueue-key]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      removeFromMotionQueue(btn.dataset.motionUnqueueKey);
     });
   });
 
@@ -1197,37 +1727,85 @@ function renderSeriesDetail(detail) {
     });
   });
 
+  const cancelBatchBtn = document.getElementById("btn-cancel-batch-dl");
+  if (cancelBatchBtn) {
+    cancelBatchBtn.addEventListener("click", () => {
+      appState.batchDownload.running = false;
+      cancelBatchBtn.disabled = true;
+      cancelBatchBtn.textContent = "Deteniendo…";
+    });
+  }
+
+  const toggleRangeBtn = document.getElementById("btn-toggle-dl-range");
+  if (toggleRangeBtn) {
+    toggleRangeBtn.addEventListener("click", () => {
+      appState.detailRange.open = !appState.detailRange.open;
+      renderSeriesDetail(detail);
+    });
+  }
+
+  const closeRangeBtn = document.getElementById("btn-close-dl-range");
+  if (closeRangeBtn) {
+    closeRangeBtn.addEventListener("click", () => {
+      appState.detailRange.open = false;
+      renderSeriesDetail(detail);
+    });
+  }
+
+  const rangeStartSel = document.getElementById("dl-range-start");
+  if (rangeStartSel) {
+    rangeStartSel.addEventListener("change", () => {
+      appState.detailRange.startKey = rangeStartSel.value;
+      const sIdx = chronoKeys.indexOf(appState.detailRange.startKey);
+      const eIdx = chronoKeys.indexOf(appState.detailRange.endKey);
+      if (sIdx > eIdx) appState.detailRange.endKey = appState.detailRange.startKey;
+      renderSeriesDetail(detail);
+    });
+  }
+
+  const rangeEndSel = document.getElementById("dl-range-end");
+  if (rangeEndSel) {
+    rangeEndSel.addEventListener("change", () => {
+      appState.detailRange.endKey = rangeEndSel.value;
+      const sIdx = chronoKeys.indexOf(appState.detailRange.startKey);
+      const eIdx = chronoKeys.indexOf(appState.detailRange.endKey);
+      if (eIdx < sIdx) appState.detailRange.startKey = appState.detailRange.endKey;
+      renderSeriesDetail(detail);
+    });
+  }
+
+  const dlRangeBtn = document.getElementById("btn-download-range");
+  if (dlRangeBtn) {
+    dlRangeBtn.addEventListener("click", () => {
+      runBatchDownload(
+        summary,
+        rangeSlice,
+        "Todos los capítulos del rango seleccionado ya están guardados offline."
+      );
+    });
+  }
+
+  const seriesCineBtn = document.getElementById("btn-series-cine-queue");
+  if (seriesCineBtn) {
+    seriesCineBtn.addEventListener("click", () => {
+      enqueueMotionAnalysis(
+        seriesPendingCine.map((c) => ({
+          sourceId: c.source_id,
+          chapterId: c.id,
+          title: c.title,
+        }))
+      );
+    });
+  }
+
   const dlVisibleBtn = document.getElementById("btn-download-visible");
   if (dlVisibleBtn) {
-    dlVisibleBtn.addEventListener("click", async () => {
-      if (appState.batchDownloading) {
-        appState.batchDownloading = false;
-        dlVisibleBtn.textContent = "Deteniendo…";
-        return;
-      }
-      const pending = visibleChapters.filter(
-        (c) => !c.external_url && !isChapterDownloaded(c.source_id, c.id)
+    dlVisibleBtn.addEventListener("click", () => {
+      runBatchDownload(
+        summary,
+        downloadableChrono,
+        "Todos los capítulos visibles ya están guardados offline."
       );
-      if (pending.length === 0) {
-        return showToast("Todos los capítulos visibles ya están guardados offline.");
-      }
-      appState.batchDownloading = true;
-      let okCount = 0;
-      for (let i = 0; i < pending.length; i++) {
-        if (!appState.batchDownloading) break;
-        const ch = pending[i];
-        dlVisibleBtn.textContent = `Descargando ${i + 1}/${pending.length} (Cancelar)`;
-        try {
-          await invoke("download_chapter", { series: summary, chapter: ch });
-          okCount++;
-          await refreshState();
-        } catch (err) {
-          showToast(`Error en "${ch.title}": ${err}`);
-        }
-      }
-      appState.batchDownloading = false;
-      showToast(`Descargados ${okCount} capítulo(s) para modo offline.`, "ready");
-      if (appState.currentDetail) renderSeriesDetail(appState.currentDetail);
     });
   }
 
@@ -2522,9 +3100,11 @@ function bindMotionProgress() {
       return;
     }
 
+    const prevJob = appState.motionJobs.get(key);
     appState.motionJobs.set(key, {
       running: !done,
       percent: Number(percent) || 0,
+      title: prevJob?.title || "Capítulo",
       message: message || "",
       error: error || null,
     });
@@ -2537,6 +3117,10 @@ function bindMotionProgress() {
       if (txt) txt.textContent = error ? `Error Cine: ${error}` : message || "Analizando…";
       if (pctEl) pctEl.textContent = `${percent || 0}%`;
       if (fill) fill.style.width = `${Math.max(0, Math.min(100, Number(percent) || 0))}%`;
+    });
+
+    document.querySelectorAll(`[data-motion-queue-pct="${CSS.escape(key)}"]`).forEach((el) => {
+      el.textContent = `${percent || 0}%`;
     });
 
     document.querySelectorAll(".btn-motion-chapter.is-running").forEach((btn) => {
