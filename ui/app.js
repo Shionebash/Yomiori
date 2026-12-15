@@ -50,6 +50,7 @@ const appState = {
   motionQueue: [],
   motionQueueRunning: false,
   motionSelected: new Set(),
+  cineNoticeShownInReader: false,
   seq: {
     search: 0,
     detail: 0,
@@ -205,6 +206,91 @@ function formatBytes(bytes = 0) {
 function isChapterDownloaded(sourceId, chapterId) {
   const list = appState.data?.downloads || [];
   return list.some((d) => d.source_id === sourceId && d.chapter_id === chapterId);
+}
+
+const CINE_NOTICE_DISMISSED_KEY = "yomiori_cine_notice_dismissed";
+
+function extractChapterNumber(title, explicitNumber = null) {
+  if (explicitNumber !== null && explicitNumber !== undefined && explicitNumber !== "") {
+    const n = Number(explicitNumber);
+    if (Number.isFinite(n)) return n;
+  }
+  const text = String(title || "");
+  if (!text) return null;
+  const keywordMatch = text.match(
+    /(?:cap[íi]tulo|cap\.?|chapter|ch\.?|episodio|ep\.?)\s*#?\s*(\d+(?:[.,]\d+)?)/i
+  );
+  if (keywordMatch) {
+    const n = Number(keywordMatch[1].replace(",", "."));
+    if (Number.isFinite(n)) return n;
+  }
+  const fallbackMatch = text.match(/(\d+(?:[.,]\d+)?)/);
+  if (fallbackMatch) {
+    const n = Number(fallbackMatch[1].replace(",", "."));
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+function sortItemsForMotionQueue(items, opts = {}) {
+  const list = Array.isArray(items) ? items : [];
+  if (list.length <= 1) return list;
+
+  const reverseTieBreak = Boolean(opts.reverseTieBreak);
+  const bySeries = new Map();
+  list.forEach((item, idx) => {
+    const seriesKey = item.seriesKey || "__single__";
+    if (!bySeries.has(seriesKey)) bySeries.set(seriesKey, []);
+    bySeries.get(seriesKey).push({ item, idx });
+  });
+
+  const sorted = [];
+  for (const entries of bySeries.values()) {
+    entries.sort((a, b) => {
+      const numA = extractChapterNumber(a.item.title, a.item.number);
+      const numB = extractChapterNumber(b.item.title, b.item.number);
+      if (numA !== null && numB !== null && numA !== numB) {
+        return numA - numB;
+      }
+      if (numA !== null && numB === null) return -1;
+      if (numA === null && numB !== null) return 1;
+      if (a.item.downloadedAt && b.item.downloadedAt && a.item.downloadedAt !== b.item.downloadedAt) {
+        return a.item.downloadedAt.localeCompare(b.item.downloadedAt);
+      }
+      return reverseTieBreak ? b.idx - a.idx : a.idx - b.idx;
+    });
+    for (const entry of entries) sorted.push(entry.item);
+  }
+  return sorted;
+}
+
+function isCineNoticeOpen() {
+  const modal = document.getElementById("cine-notice-modal");
+  return Boolean(modal && !modal.classList.contains("hidden"));
+}
+
+function maybeShowCineExperimentalNotice() {
+  if (appState.cineNoticeShownInReader) return;
+  if (localStorage.getItem(CINE_NOTICE_DISMISSED_KEY) === "1") return;
+  const modal = document.getElementById("cine-notice-modal");
+  if (!modal) return;
+  const checkbox = document.getElementById("cine-notice-dont-show");
+  if (checkbox) checkbox.checked = false;
+  appState.cineNoticeShownInReader = true;
+  modal.classList.remove("hidden");
+  document.getElementById("btn-cine-notice-accept")?.focus();
+}
+
+function closeCineExperimentalNotice(savePreference = true) {
+  const modal = document.getElementById("cine-notice-modal");
+  if (!modal || modal.classList.contains("hidden")) return;
+  if (savePreference) {
+    const checkbox = document.getElementById("cine-notice-dont-show");
+    if (checkbox?.checked) {
+      localStorage.setItem(CINE_NOTICE_DISMISSED_KEY, "1");
+    }
+  }
+  modal.classList.add("hidden");
 }
 
 function motionChapterKey(sourceId, chapterId) {
@@ -1070,13 +1156,17 @@ function renderDownloads() {
   const queueAllBtn = document.getElementById("btn-cine-queue-all");
   if (queueAllBtn) {
     queueAllBtn.addEventListener("click", () => {
-      enqueueMotionAnalysis(
+      const toQueue = sortItemsForMotionQueue(
         pendingCineAll.map((d) => ({
           sourceId: d.source_id,
           chapterId: d.chapter_id,
           title: d.chapter_title,
-        }))
+          seriesKey: d.series_key,
+          downloadedAt: d.downloaded_at,
+        })),
+        { reverseTieBreak: true }
       );
+      enqueueMotionAnalysis(toQueue);
     });
   }
 
@@ -1108,11 +1198,16 @@ function renderDownloads() {
   const queueSelectedBtn = document.getElementById("btn-cine-queue-selected");
   if (queueSelectedBtn) {
     queueSelectedBtn.addEventListener("click", () => {
-      const toQueue = selectedItems.map((d) => ({
-        sourceId: d.source_id,
-        chapterId: d.chapter_id,
-        title: d.chapter_title,
-      }));
+      const toQueue = sortItemsForMotionQueue(
+        selectedItems.map((d) => ({
+          sourceId: d.source_id,
+          chapterId: d.chapter_id,
+          title: d.chapter_title,
+          seriesKey: d.series_key,
+          downloadedAt: d.downloaded_at,
+        })),
+        { reverseTieBreak: true }
+      );
       appState.motionSelected.clear();
       enqueueMotionAnalysis(toQueue);
     });
@@ -1144,13 +1239,17 @@ function renderDownloads() {
           getMotionQueuePosition(k) === 0
         );
       });
-      enqueueMotionAnalysis(
+      const toQueue = sortItemsForMotionQueue(
         pending.map((d) => ({
           sourceId: d.source_id,
           chapterId: d.chapter_id,
           title: d.chapter_title,
-        }))
+          seriesKey: d.series_key,
+          downloadedAt: d.downloaded_at,
+        })),
+        { reverseTieBreak: true }
       );
+      enqueueMotionAnalysis(toQueue);
     });
   });
 
@@ -1788,13 +1887,15 @@ function renderSeriesDetail(detail) {
   const seriesCineBtn = document.getElementById("btn-series-cine-queue");
   if (seriesCineBtn) {
     seriesCineBtn.addEventListener("click", () => {
-      enqueueMotionAnalysis(
+      const toQueue = sortItemsForMotionQueue(
         seriesPendingCine.map((c) => ({
           sourceId: c.source_id,
           chapterId: c.id,
           title: c.title,
+          number: c.number,
         }))
       );
+      enqueueMotionAnalysis(toQueue);
     });
   }
 
@@ -1966,6 +2067,7 @@ async function renderReaderContent() {
   }
 
   if (appState.reader.mode === "motion") {
+    maybeShowCineExperimentalNotice();
     const ch = appState.reader.chapters?.[appState.reader.chapterIndex];
     const renderSeq = appState.seq.chapter;
     const myRenderSeq = ++appState.seq.readerRender;
@@ -2021,6 +2123,8 @@ async function renderReaderContent() {
         renderReaderContent();
       });
       document.getElementById("btn-motion-back-webtoon")?.addEventListener("click", () => {
+        closeCineExperimentalNotice(false);
+        appState.cineNoticeShownInReader = false;
         appState.reader.mode = "webtoon";
         renderReaderContent();
       });
@@ -2659,16 +2763,22 @@ function bindEvents() {
 
   // Reader events
   document.getElementById("btn-reader-close").addEventListener("click", () => {
+    closeCineExperimentalNotice(false);
+    appState.cineNoticeShownInReader = false;
     destroyMotionPlayer();
     window.NovelReader?.unmount();
     document.getElementById("reader-overlay").classList.add("hidden");
   });
   document.getElementById("btn-mode-webtoon").addEventListener("click", () => {
+    closeCineExperimentalNotice(false);
+    appState.cineNoticeShownInReader = false;
     appState.reader.mode = "webtoon";
     appState.reader.userSwitchedMode = true;
     renderReaderContent();
   });
   document.getElementById("btn-mode-paged").addEventListener("click", () => {
+    closeCineExperimentalNotice(false);
+    appState.cineNoticeShownInReader = false;
     appState.reader.mode = "paged";
     appState.reader.userSwitchedMode = true;
     renderReaderContent();
@@ -2677,6 +2787,24 @@ function bindEvents() {
     appState.reader.mode = "motion";
     appState.reader.userSwitchedMode = true;
     renderReaderContent();
+  });
+  document.getElementById("btn-cine-notice-accept")?.addEventListener("click", () => {
+    closeCineExperimentalNotice(true);
+  });
+  document.getElementById("btn-cine-notice-close")?.addEventListener("click", () => {
+    closeCineExperimentalNotice(true);
+  });
+  document.getElementById("btn-cine-notice-webtoon")?.addEventListener("click", () => {
+    closeCineExperimentalNotice(true);
+    appState.cineNoticeShownInReader = false;
+    appState.reader.mode = "webtoon";
+    appState.reader.userSwitchedMode = true;
+    renderReaderContent();
+  });
+  document.getElementById("cine-notice-modal")?.addEventListener("click", (e) => {
+    if (e.target === e.currentTarget) {
+      closeCineExperimentalNotice(true);
+    }
   });
   document.getElementById("reader-width-range").addEventListener("input", (e) => {
     appState.reader.widthPct = Number(e.target.value);
@@ -2757,11 +2885,17 @@ function bindEvents() {
       return;
     }
     if (e.key === "Escape") {
+      if (isCineNoticeOpen()) {
+        closeCineExperimentalNotice(true);
+        return;
+      }
+      appState.cineNoticeShownInReader = false;
       destroyMotionPlayer();
       window.NovelReader?.unmount();
       document.getElementById("reader-overlay").classList.add("hidden");
       return;
     }
+    if (isCineNoticeOpen()) return;
     const targetTag = e.target?.tagName;
     if (
       targetTag === "INPUT" ||

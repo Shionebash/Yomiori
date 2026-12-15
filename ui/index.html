@@ -636,6 +636,102 @@
     </section>
 
     <div class="reader-stage" id="reader-stage"></div>
+
+    <!-- Cine Mode Experimental Notice Modal -->
+    <div class="cine-notice-backdrop hidden" id="cine-notice-modal" role="dialog" aria-modal="true" aria-labelledby="cine-notice-title" aria-describedby="cine-notice-lead">
+      <div class="cine-notice-card">
+        <div class="cine-notice-head">
+          <div class="cine-notice-icon" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="4" width="20" height="16" rx="2.5"></rect>
+              <path d="M7 4v16"></path>
+              <path d="M17 4v16"></path>
+              <path d="M2 9h5"></path>
+              <path d="M2 15h5"></path>
+              <path d="M17 9h5"></path>
+              <path d="M17 15h5"></path>
+              <path d="m10.5 9.5 4 2.5-4 2.5v-5Z" fill="currentColor" stroke="none"></path>
+            </svg>
+          </div>
+          <div class="cine-notice-heading">
+            <span class="cine-notice-badge">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10 2v7.31"></path>
+                <path d="M14 9.3V2"></path>
+                <path d="M8.5 2h7"></path>
+                <path d="M14 9.3a6.5 6.5 0 1 1-4 0"></path>
+                <path d="M5.52 16h12.96"></path>
+              </svg>
+              Función experimental
+            </span>
+            <h3 class="cine-notice-title" id="cine-notice-title">Modo Cine en desarrollo</h3>
+          </div>
+          <button type="button" class="btn-ghost btn-sm cine-notice-close" id="btn-cine-notice-close" title="Cerrar aviso" aria-label="Cerrar aviso">✕</button>
+        </div>
+
+        <p class="cine-notice-lead" id="cine-notice-lead">
+          El Modo Cine analiza automáticamente cada página para animar viñetas y globos de diálogo. Al ser una función experimental, el resultado puede presentar imperfecciones.
+        </p>
+
+        <ul class="cine-notice-list">
+          <li class="cine-notice-item">
+            <span class="cine-notice-item-ico is-warn" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="3" width="7" height="9" rx="1.5"></rect>
+                <rect x="14" y="3" width="7" height="5" rx="1.5"></rect>
+                <rect x="14" y="12" width="7" height="9" rx="1.5"></rect>
+                <rect x="3" y="16" width="7" height="5" rx="1.5"></rect>
+              </svg>
+            </span>
+            <div>
+              <strong>Detección de paneles</strong>
+              <span>En composiciones complejas, bordes irregulares o dobles páginas, algunos paneles pueden recortarse mal o leerse fuera de orden.</span>
+            </div>
+          </li>
+          <li class="cine-notice-item">
+            <span class="cine-notice-item-ico is-accent" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+                <path d="M12 8v3"></path>
+                <path d="M12 14h.01"></path>
+              </svg>
+            </span>
+            <div>
+              <strong>Globos de diálogo y cámara</strong>
+              <span>Algunos textos, onomatopeyas o encuadres de cámara pueden omitirse o mostrar pequeños saltos visuales.</span>
+            </div>
+          </li>
+          <li class="cine-notice-item">
+            <span class="cine-notice-item-ico is-ok" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path>
+                <path d="M3 3v5h5"></path>
+              </svg>
+            </span>
+            <div>
+              <strong>Cambia de modo cuando quieras</strong>
+              <span>Si un capítulo falla al analizarse, puedes volver al lector Webtoon o Paginado desde la barra superior sin perder tu progreso.</span>
+            </div>
+          </li>
+        </ul>
+
+        <div class="cine-notice-footer">
+          <label class="cine-notice-check">
+            <input type="checkbox" id="cine-notice-dont-show" />
+            <span>No volver a mostrar este aviso</span>
+          </label>
+          <div class="cine-notice-actions">
+            <button type="button" class="btn-ghost btn-sm" id="btn-cine-notice-webtoon">Volver a Webtoon</button>
+            <button type="button" class="btn-primary btn-sm" id="btn-cine-notice-accept">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M8 5.14v14l11-7-11-7Z"></path>
+              </svg>
+              <span>Entendido, continuar</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <aside class="update-card hidden" id="update-card" role="dialog" aria-labelledby="update-card-title" aria-describedby="update-card-notes">
